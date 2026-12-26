@@ -67,14 +67,6 @@ final class PreferenceCompatibilityTests: XCTestCase {
         ])
     }
 
-    func testSliderColorEncodings() throws {
-        try checkEncodings([
-            ("White", "white", SliderColorEnum.white),
-            ("Match album art", "albumArt", .albumArt),
-            ("Accent color", "accent", .accent)
-        ])
-    }
-
     func testLegacyBooleansMigrateOnceAndKeepUnrelatedValues() throws {
         for (legacy, current, _) in renamedKeys {
             for value in [false, true] {

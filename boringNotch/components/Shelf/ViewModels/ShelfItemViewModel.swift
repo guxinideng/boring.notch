@@ -152,7 +152,7 @@ final class ShelfItemViewModel: ObservableObject {
             sharingAccessingURLs = fileURLs.filter { $0.startAccessingSecurityScopedResource() }
 
             // Create and retain lifecycle delegate for the entire share operation
-            let lifecycle = SharingStateManager.shared.makeDelegate { [weak self] in
+            let lifecycle = SharingStateManager.shared.makeDelegate { [weak self] _ in
                 self?.sharingLifecycle = nil
                 self?.stopSharingAccessingURLs()
             }

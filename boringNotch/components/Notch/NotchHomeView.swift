@@ -14,15 +14,22 @@ import SwiftUI
 
 struct MusicPlayerView: View {
     @EnvironmentObject var vm: BoringViewModel
+    @ObservedObject private var musicManager = MusicManager.shared
     let albumArtNamespace: Namespace.ID
     let horizontalMediaGestureFeedback: CGFloat
     @Binding var isHoveringMusicArea: Bool
 
     var body: some View {
-        HStack {
-            AlbumArtView(vm: vm, albumArtNamespace: albumArtNamespace).frame(width: 120).padding(.all, 5 * (vm.notchSize.height / 190))
-            MusicControlsView(horizontalMediaGestureFeedback: horizontalMediaGestureFeedback)
-                .compositingGroup()
+        Group {
+            if musicManager.isBrowserVideo {
+                VideoPanel(albumArtNamespace: albumArtNamespace, horizontalMediaGestureFeedback: horizontalMediaGestureFeedback)
+            } else {
+                HStack(spacing: 0) {
+                    AlbumArtView(vm: vm, albumArtNamespace: albumArtNamespace).frame(width: 120).padding(.all, 5 * (vm.notchSize.height / 190))
+                    PlayerPanel(horizontalMediaGestureFeedback: horizontalMediaGestureFeedback)
+                        .compositingGroup()
+                }
+            }
         }
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -38,7 +45,6 @@ struct AlbumArtView: View {
     @ObservedObject var musicManager = MusicManager.shared
     @ObservedObject var vm: BoringViewModel
     let albumArtNamespace: Namespace.ID
-    @Default(.showMediaSourceAppIcon) private var showMediaSourceAppIcon
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -69,7 +75,6 @@ struct AlbumArtView: View {
             } label: {
                 ZStack(alignment: .bottomTrailing) {
                     albumArtImage
-                    appIconOverlay
                 }
             }
             .buttonStyle(PlainButtonStyle())
@@ -97,166 +102,11 @@ struct AlbumArtView: View {
             )
             .matchedGeometryEffect(id: "albumArt", in: albumArtNamespace)
     }
-
-    @ViewBuilder
-    private var appIconOverlay: some View {
-        if showMediaSourceAppIcon && vm.notchState == .open && !musicManager.usingAppIconForArtwork {
-            appIcon(for: musicManager.bundleIdentifier ?? MediaAppBundleID.appleMusic)
-                .resizable().scaledToFit()
-                .frame(width: 30, height: 30)
-                .offset(x: 10, y: 10)
-                .transition(.scale.combined(with: .opacity))
-                .zIndex(2)
-        }
-    }
 }
 
-struct MusicControlsView: View {
-    @ObservedObject var musicManager = MusicManager.shared
-    @EnvironmentObject var vm: BoringViewModel
-    let horizontalMediaGestureFeedback: CGFloat
-    @State private var sliderValue: Double = 0
-    @State private var dragging: Bool = false
-    @State private var lastDragged: Date = .distantPast
-    @Default(.musicControlSlots) private var slotConfig
-    @Default(.musicControlSlotLimit) private var slotLimit
-    @Default(.showRemainingTime) private var showRemainingTime
-
-    var body: some View {
-        VStack(alignment: .leading) {
-            songInfoAndSlider
-            slotToolbar
-        }
-        .buttonStyle(PlainButtonStyle())
-    }
-
-    private var songInfoAndSlider: some View {
-        GeometryReader { geo in
-            VStack(alignment: .leading, spacing: 4) {
-                songInfo(width: geo.size.width)
-                musicSlider
-            }
-        }
-        .padding(.top, 10)
-        .padding(.leading, 5)
-    }
-
-    private func songInfo(width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            MarqueeText(musicManager.songTitle, font: .headline, color: .white, frameWidth: width)
-            MarqueeText(
-                musicManager.artistName,
-                font: .headline,
-                color: Defaults[.playerColorTinting]
-                    ? Color(nsColor: musicManager.avgColor)
-                        .ensureMinimumBrightness(factor: 0.6) : .gray,
-                frameWidth: width
-            )
-            .fontWeight(.medium)
-            if Defaults[.enableLyrics] {
-                TimelineView(.animation(minimumInterval: 0.25)) { timeline in
-                    let currentElapsed: Double = {
-                        guard musicManager.isPlaying else { return musicManager.elapsedTime }
-                        let delta = timeline.date.timeIntervalSince(musicManager.timestampDate)
-                        let progressed = musicManager.elapsedTime + (delta * musicManager.playbackRate)
-                        return min(max(progressed, 0), musicManager.songDuration)
-                    }()
-                    let lyricDisplay: (line: String, displayDuration: Double?, animationID: Double?) = {
-                        if LyricsService.shared.isFetchingLyrics { return ("Loading lyrics…", nil, nil) }
-                        if !LyricsService.shared.syncedLyrics.isEmpty {
-                            let context = LyricsService.shared.lyricLineContext(at: currentElapsed)
-                            let displayDuration = context.endTime.map { max($0 - currentElapsed, 0) }
-                            return (context.text, displayDuration, context.startTime)
-                        }
-                        let trimmed = musicManager.currentLyrics.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let line = trimmed.isEmpty ? "No lyrics found" : trimmed.replacingOccurrences(of: "\n", with: " ")
-                        return (line, nil, nil)
-                    }()
-                    let line = lyricDisplay.line
-                    let isPersian = line.unicodeScalars.contains { scalar in
-                        let v = scalar.value
-                        return v >= 0x0600 && v <= 0x06FF
-                    }
-                    let lyricFont: Font = isPersian
-                        ? .custom("Vazirmatn-Regular", size: NSFont.preferredFont(forTextStyle: .subheadline).pointSize)
-                        : .subheadline
-                    TimedLyricText(
-                        line,
-                        font: lyricFont,
-                        nsFont: .subheadline,
-                        color: musicManager.isFetchingLyrics ? .gray.opacity(0.7) : .gray,
-                        displayDuration: lyricDisplay.displayDuration,
-                        animationID: lyricDisplay.animationID,
-                        frameWidth: width
-                    )
-                    .lineLimit(1)
-                    .opacity(musicManager.isPlaying ? 1 : 0)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-            }
-        }
-    }
-
-    private var musicSlider: some View {
-        MusicPlaybackTimeline(playbackRate: musicManager.playbackRate) { date in
-            MusicSliderView(
-                sliderValue: $sliderValue,
-                duration: $musicManager.songDuration,
-                lastDragged: $lastDragged,
-                color: musicManager.avgColor,
-                dragging: $dragging,
-                currentDate: date,
-                timestampDate: musicManager.timestampDate,
-                elapsedTime: musicManager.elapsedTime,
-                playbackRate: musicManager.playbackRate,
-                isPlaying: musicManager.isPlaying,
-                onValueChange: { newValue in
-                    MusicManager.shared.seek(to: newValue)
-                },
-                trailingLabel: showRemainingTime ? .remaining : .duration
-            )
-            .padding(.top, 5)
-            .frame(height: 36)
-        }
-    }
-
-    private var slotToolbar: some View {
-        let slots = activeSlots
-        return HStack(spacing: 6) {
-            ForEach(Array(slots.enumerated()), id: \.offset) { _, slot in
-                slotView(for: slot)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .center)
-    }
-
-    private var activeSlots: [MusicControlButton] {
-        let sanitizedLimit = min(
-            max(slotLimit, MusicControlButton.minSlotCount),
-            MusicControlButton.maxSlotCount
-        )
-        let padded = slotConfig.padded(to: sanitizedLimit, filler: .none)
-        let result = Array(padded.prefix(sanitizedLimit))
-        // If calendar and camera are both visible alongside music, hide the edge slots
-        let shouldHideEdges = Defaults[.showCalendar] && Defaults[.showMirror] && vm.camera.cameraAvailable && vm.camera.isSessionRunning
-        if shouldHideEdges && result.count >= 5 {
-            return Array(result.dropFirst().dropLast())
-        }
-
-        return result
-    }
-
-    private func slotView(for slot: MusicControlButton) -> some View {
-        MusicControlSlotButton(
-            slot: slot,
-            horizontalMediaGestureFeedback: horizontalMediaGestureFeedback
-        )
-    }
-}
-
-/// A single transport button, shared by the standard and compact layouts so
-/// both render the exact same controls — sizing, glyphs, swipe-to-skip
-/// bounce — and can't drift apart.
+/// A single transport button, shared by the player panels so they render the
+/// exact same controls — sizing, glyphs, swipe-to-skip bounce — and can't
+/// drift apart.
 struct MusicControlSlotButton: View {
     @ObservedObject var musicManager = MusicManager.shared
     let slot: MusicControlButton
@@ -274,6 +124,8 @@ struct MusicControlSlotButton: View {
                     MusicManager.shared.previousTrack()
                 }
                 .scaleEffect(horizontalMediaGestureFeedback > 0 ? 1.12 : 1)
+                .disabled(!musicManager.canGoPrevious)
+                .opacity(musicManager.canGoPrevious ? 1 : 0.35)
                 .animation(.interactiveSpring(response: 0.18, dampingFraction: 0.62), value: horizontalMediaGestureFeedback)
             case .playPause:
                 HoverButton(icon: musicManager.isPlaying ? "pause.fill" : "play.fill", scale: .large) {
@@ -284,6 +136,8 @@ struct MusicControlSlotButton: View {
                     MusicManager.shared.nextTrack()
                 }
                 .scaleEffect(horizontalMediaGestureFeedback < 0 ? 1.12 : 1)
+                .disabled(!musicManager.canGoNext)
+                .opacity(musicManager.canGoNext ? 1 : 0.35)
                 .animation(.interactiveSpring(response: 0.18, dampingFraction: 0.62), value: horizontalMediaGestureFeedback)
             case .repeatMode:
                 HoverButton(icon: repeatIcon, iconColor: repeatIconColor, scale: .medium) {
@@ -367,7 +221,7 @@ struct FavoriteControlButton: View {
 }
 
 /// Audio-output slot for a control row. Shows where audio is going and
-/// switches it, via a popover device picker. Both layouts use this through
+/// switches it, via a popover device picker. Used through
 /// MusicControlSlotButton.
 struct MediaOutputSlotButton: View {
     @EnvironmentObject private var vm: BoringViewModel
@@ -442,11 +296,111 @@ struct MediaOutputSlotButton: View {
     }
 }
 
-// Internal so the compact layout's slot row can share the padding rule.
-extension Array where Element == MusicControlButton {
-    func padded(to length: Int, filler: MusicControlButton) -> [MusicControlButton] {
-        if count >= length { return self }
-        return self + Array(repeating: filler, count: length - count)
+/// Output device list for the media-output button.
+/// Row treatment follows macOS's AirPlay output menu: rounded highlight on
+/// hover, circular icon badge marking the active output, no checkmark.
+struct AudioOutputPicker: View {
+    @ObservedObject var routeManager: AudioRouteManager
+    let onSelect: () -> Void
+
+    /// Apple's rows use a softly rounded rectangle, not a full pill.
+    private let rowCornerRadius: CGFloat = 8
+    private let listInset: CGFloat = 8
+    private let badgeSize: CGFloat = 24
+    private let hoverFill: CGFloat = 0.1
+    private let pressedFill: CGFloat = 0.18
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Output")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+
+            if routeManager.devices.isEmpty {
+                // Enumeration is async, so an empty list on first open is
+                // normal rather than an error worth alarming anyone about.
+                Text("Looking for devices…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+            } else {
+                ForEach(routeManager.devices) { device in
+                    deviceRow(device)
+                }
+                .padding(.horizontal, listInset)
+                .padding(.bottom, 6)
+            }
+        }
+        .frame(minWidth: 220)
+    }
+
+    private func deviceRow(_ device: AudioOutputDevice) -> some View {
+        let isSelected = device.id == routeManager.activeDeviceID
+
+        return Button {
+            routeManager.select(device)
+            onSelect()
+        } label: {
+            HStack(spacing: 10) {
+                deviceIcon(device, isSelected: isSelected)
+
+                Text(device.name)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 10)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .contentShape(RoundedRectangle(cornerRadius: rowCornerRadius))
+        }
+        .buttonStyle(AudioOutputRowButtonStyle(
+            cornerRadius: rowCornerRadius,
+            hoverFill: hoverFill,
+            pressedFill: pressedFill
+        ))
+    }
+
+    /// White badge + accent glyph for the active output, dim badge + white
+    /// glyph for the rest.
+    @ViewBuilder
+    private func deviceIcon(_ device: AudioOutputDevice, isSelected: Bool) -> some View {
+        Image(systemName: device.iconName)
+            .font(.system(size: badgeSize * 0.55, weight: .regular))
+            .foregroundStyle(isSelected ? Color.accentColor : Color.white)
+            .frame(width: badgeSize, height: badgeSize)
+            .background(isSelected ? Color.white : Color.white.opacity(0.22), in: Circle())
+    }
+}
+
+private struct AudioOutputRowButtonStyle: ButtonStyle {
+    let cornerRadius: CGFloat
+    let hoverFill: CGFloat
+    let pressedFill: CGFloat
+
+    @State private var isHovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fill: CGFloat
+        if configuration.isPressed {
+            fill = pressedFill
+        } else {
+            fill = isHovering ? hoverFill : 0
+        }
+
+        return configuration.label
+            .background(Color.white.opacity(fill), in: RoundedRectangle(cornerRadius: cornerRadius))
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.12)) {
+                    isHovering = hovering
+                }
+            }
     }
 }
 
@@ -551,138 +505,54 @@ struct VolumeControlView: View {
 
 struct NotchHomeView: View {
     @EnvironmentObject var vm: BoringViewModel
-    @ObservedObject var batteryModel = BatteryStatusViewModel.shared
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     let albumArtNamespace: Namespace.ID
     let horizontalMediaGestureFeedback: CGFloat
     @Binding var isHoveringMusicArea: Bool
+    @Default(.showCalendar) private var showCalendar
+    // 只跟踪“是否空闲”，避免播放进度变化时整页重绘。
+    @State private var isPlaying = MusicManager.shared.isPlaying
+    @State private var isPlayerIdle = MusicManager.shared.isPlayerIdle
 
-    var body: some View {
-        mainContent
-            .transition(.opacity)
+    private var showsIdleHome: Bool {
+        IdleHomeView.shouldReplacePlayer(
+            isPlaying: isPlaying, isPlayerIdle: isPlayerIdle,
+            showCalendar: showCalendar)
     }
 
-    private var shouldShowCamera: Bool {
-        Defaults[.showMirror] && vm.camera.cameraAvailable && vm.camera.isSessionRunning
+    /// 播放器和日历互换：旧的先淡出去，新的再从下面一点浮上来，两个不叠在一起闪。
+    private static let swap = AnyTransition.asymmetric(
+        insertion: .opacity.combined(with: .offset(y: 8)).animation(.smooth(duration: 0.4).delay(0.16)),
+        removal: .opacity.animation(.easeOut(duration: 0.16)))
+
+    var body: some View {
+        Group {
+            if showsIdleHome {
+                IdleHomeView()
+                    .onHover { vm.isHoveringCalendar = $0 }
+                    .onDisappear { vm.isHoveringCalendar = false }
+                    .blur(radius: vm.notchState == .closed ? 30 : 0)
+                    .transition(Self.swap)
+            } else {
+                mainContent
+                    .transition(Self.swap)
+            }
+        }
+        .animation(.smooth(duration: 0.3), value: showsIdleHome)
+        .onReceive(MusicManager.shared.$isPlaying.removeDuplicates()) { isPlaying = $0 }
+        .onReceive(MusicManager.shared.$isPlayerIdle.removeDuplicates()) { isPlayerIdle = $0 }
     }
 
     private var mainContent: some View {
-        HStack(alignment: .top, spacing: (shouldShowCamera && Defaults[.showCalendar]) ? 10 : 15) {
+        // 放歌时只显示播放器；日程只在空闲时出现（见 IdleHomeView）。
+        HStack(alignment: .top, spacing: 15) {
             MusicPlayerView(
                 albumArtNamespace: albumArtNamespace,
                 horizontalMediaGestureFeedback: horizontalMediaGestureFeedback,
                 isHoveringMusicArea: $isHoveringMusicArea
             )
-
-            if Defaults[.showCalendar] {
-                CalendarView()
-                    .frame(width: shouldShowCamera ? 170 : 215)
-                    .onHover { isHovering in
-                        vm.isHoveringCalendar = isHovering
-                    }
-                    .environmentObject(vm)
-                    .transition(.opacity)
-            }
-
-            if shouldShowCamera {
-                CameraPreviewView(camera: vm.camera)
-                    .scaledToFit()
-                    .opacity(vm.notchState == .closed ? 0 : 1)
-                    .animation(.interactiveSpring(response: 0.32, dampingFraction: 0.76, blendDuration: 0), value: shouldShowCamera)
-                
-            }
         }
-        .transition(.opacity)
         .blur(radius: vm.notchState == .closed ? 30 : 0)
-    }
-}
-
-struct MusicSliderView: View {
-    @Binding var sliderValue: Double
-    @Binding var duration: Double
-    @Binding var lastDragged: Date
-    var color: NSColor
-    @Binding var dragging: Bool
-    let currentDate: Date
-    let timestampDate: Date
-    let elapsedTime: Double
-    let playbackRate: Double
-    let isPlaying: Bool
-    var onValueChange: (Double) -> Void
-
-    // Ported from Atoll (GPL-3.0, itself a boring.notch fork) so the
-    // trailing timestamp can count down instead of showing the duration.
-    var trailingLabel: TrailingLabel = .duration
-
-    enum TrailingLabel {
-        case duration
-        /// Counts down: "-2:56".
-        case remaining
-    }
-
-    var body: some View {
-        VStack {
-            sliderCore
-                .frame(height: sliderFrameHeight, alignment: .center)
-
-            HStack {
-                Text(timeString(from: sliderValue))
-                Spacer()
-                Text(trailingTimeText)
-            }
-            .fontWeight(.medium)
-            .foregroundColor(timeLabelColor)
-            .font(.caption)
-        }
-        .onChange(of: currentDate) {
-           guard !dragging, timestampDate.timeIntervalSince(lastDragged) > -1 else { return }
-            sliderValue = MusicManager.shared.estimatedPlaybackPosition(at: currentDate)
-        }
-    }
-
-    private var sliderCore: some View {
-        CustomSlider(
-            value: $sliderValue,
-            range: 0...duration,
-            color: Defaults[.sliderColor] == SliderColorEnum.albumArt
-                ? Color(nsColor: color).ensureMinimumBrightness(factor: 0.8)
-                : Defaults[.sliderColor] == SliderColorEnum.accent ? .effectiveAccent : .white,
-            dragging: $dragging,
-            lastDragged: $lastDragged,
-            onValueChange: onValueChange
-        )
-    }
-
-    private var timeLabelColor: Color {
-        Defaults[.playerColorTinting]
-            ? Color(nsColor: color).ensureMinimumBrightness(factor: 0.6) : .gray
-    }
-
-    private var trailingTimeText: String {
-        switch trailingLabel {
-        case .duration:
-            return timeString(from: duration)
-        case .remaining:
-            return "-" + timeString(from: max(duration - sliderValue, 0))
-        }
-    }
-
-    private var sliderFrameHeight: CGFloat {
-        10
-    }
-
-    func timeString(from seconds: Double) -> String {
-        guard seconds.isFinite else { return "--:--" }
-        let totalMinutes = Int(seconds) / 60
-        let remainingSeconds = Int(seconds) % 60
-        let hours = totalMinutes / 60
-        let minutes = totalMinutes % 60
-
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, remainingSeconds)
-        } else {
-            return String(format: "%d:%02d", minutes, remainingSeconds)
-        }
     }
 }
 
@@ -694,6 +564,8 @@ struct CustomSlider: View {
     @Binding var lastDragged: Date
     var onValueChange: ((Double) -> Void)?
     var onDragChange: ((Double) -> Void)?
+    /// 换成别的样子来画，拖动方式不变；nil 就是普通的一根线。
+    var art: ((Double) -> ProgressArt)?
 
     var body: some View {
         GeometryReader { geometry in
@@ -704,17 +576,23 @@ struct CustomSlider: View {
             let progress = rangeSpan == .zero ? 0 : (value - range.lowerBound) / rangeSpan
             let filledTrackWidth = min(max(progress, 0), 1) * width
 
-            ZStack(alignment: .leading) {
-                Rectangle()
-                    .fill(.gray.opacity(0.3))
-                    .frame(height: height)
+            Group {
+                if let art {
+                    art(min(max(progress, 0), 1))
+                } else {
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(.gray.opacity(0.3))
+                            .frame(height: height)
 
-                Rectangle()
-                    .fill(color)
-                    .frame(width: filledTrackWidth, height: height)
+                        Rectangle()
+                            .fill(color)
+                            .frame(width: filledTrackWidth, height: height)
+                    }
+                    .cornerRadius(height / 2)
+                }
             }
-            .cornerRadius(height / 2)
-            .frame(height: 10)
+            .frame(width: width, height: 10)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)

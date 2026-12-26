@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Boring Notch 网页播放",
+  "version": "1.1",
+  "description": "把网页里正在播放的内容交给本机的 Boring Notch，并接收播放控制。数据只在本机传递。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqx5nJLUutMOKB6D5+BNGU35aXn+5CDwea2ooDoPrq74yZWBcfHkm+rtyGX3UCV07MTSTc/j93K7ewDPqLa2qNgjrrsHt0d+0gTigGFNDiVx6DpkYadkJdXQdOhbljFNDXOnH7BoSJHUBMPWxW/1UhJFALuzZL5a96bA5c2dcrMBBaNCS+ExzGwvte+baLaY4kUmH/JolumVvcn5wTNFjfkqdwGZ4vztO0b4SLVWt0gE9kKp1Fw0+wiPZazSEbVwsyfka9qO7W6Yv9e9HIfQxgD4fdiFEzS14nCjARrSbxNJwefZe10YVvb0vcJI9nGzAI3GZnfMhvBpEx2jQ20Jg2QIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["scripting"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Boring Notch" },
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["relay.js"], "run_at": "document_start", "all_frames": true },
+    { "matches": ["http://*/*", "https://*/*"], "js": ["page.js"], "run_at": "document_start", "all_frames": true, "world": "MAIN" }
+  ]
+}

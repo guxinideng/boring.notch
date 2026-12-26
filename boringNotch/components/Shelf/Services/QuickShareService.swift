@@ -7,11 +7,13 @@
 
 import AppKit
 import Foundation
+import SwiftUI
 import UniformTypeIdentifiers
 
 /// Dynamic representation of a sharing provider discovered at runtime
 struct QuickShareProvider: Identifiable, Hashable, Sendable {
-    static let airDropId = "AirDrop"
+    /// 服务用系统显示的名字当编号，中文系统里叫「隔空投送」，不能写死英文。
+    static let airDropId = NSSharingService(named: .sendViaAirDrop)?.title ?? "AirDrop"
     static let systemShareMenuId = "System Share Menu"
     static let systemShareMenu = QuickShareProvider(id: systemShareMenuId, supportsRawText: true)
 
@@ -106,9 +108,6 @@ final class QuickShareService: ObservableObject {
     private var cachedIcons: [String: NSImage] = [:]
     private let applicationIconIndex = ApplicationIconIndex()
     private var isApplicationIconCacheLoading = false
-    // Hold security-scoped URLs during sharing
-    private var sharingAccessingURLs: [URL] = []
-    private var lifecycleDelegate: SharingLifecycleDelegate?
 
     init() {
         Task {
@@ -246,20 +245,58 @@ final class QuickShareService: ObservableObject {
     }
 
     // MARK: - Sharing
+
+    /// 点分享按钮时要传的东西：选中了就只传选中的，没选就全传。
     @MainActor
-    func shareFilesOrText(_ items: [Any], using provider: QuickShareProvider, from view: NSView?) async {
+    static func itemsToShare(from items: [ShelfItem], selected: Set<UUID>) -> [ShelfItem] {
+        let chosen = items.filter { selected.contains($0.id) }
+        return chosen.isEmpty ? items : chosen
+    }
+
+    /// 直接传暂存区里的东西，不再弹窗找文件。隔空投送成功后移出暂存区，原文件不动。
+    @MainActor
+    func shareShelfItems(_ items: [ShelfItem], using provider: QuickShareProvider, from view: NSView?) async {
+        var content: [Any] = []
+        var temporaryURLs: [URL] = []
+        for item in items {
+            switch item.kind {
+            case .file:
+                if let url = ShelfStateViewModel.shared.resolveAndUpdateBookmark(for: item) { content.append(url) }
+            case .link(let url):
+                content.append(url)
+            case .text(let string):
+                // 隔空投送不收纯文字，先存成一个临时文件。
+                if provider.supportsRawText {
+                    content.append(string)
+                } else if let url = await TemporaryFileStorageService.shared.createTempFile(for: .text(string)) {
+                    content.append(url)
+                    temporaryURLs.append(url)
+                }
+            }
+        }
+        guard !content.isEmpty else { return }
+        await shareFilesOrText(content, using: provider, from: view, temporaryURLs: temporaryURLs) {
+            guard provider.id == QuickShareProvider.airDropId else { return }
+            withAnimation(.smooth) { ShelfStateViewModel.shared.removeShared(items) }
+            ShelfSelectionModel.shared.clear()
+        }
+    }
+
+    @MainActor
+    func shareFilesOrText(
+        _ items: [Any], using provider: QuickShareProvider, from view: NSView?,
+        temporaryURLs: [URL] = [], onShared: (@MainActor () -> Void)? = nil
+    ) async {
         let fileURLs = items.compactMap { $0 as? URL }.filter { $0.isFileURL }
-        // Stop any previous sharing access
-        stopSharingAccessingURLs()
         // Start security-scoped access for all file URLs
-        sharingAccessingURLs = fileURLs.filter { $0.startAccessingSecurityScopedResource() }
+        let accessingURLs = fileURLs.filter { $0.startAccessingSecurityScopedResource() }
 
         // Setup lifecycle delegate to keep notch open during picker/service
-        let delegate = SharingStateManager.shared.makeDelegate { [weak self] in
-            self?.lifecycleDelegate = nil
-            self?.stopSharingAccessingURLs()
+        let delegate = SharingStateManager.shared.makeDelegate { didShare in
+            if didShare { onShared?() }
+            accessingURLs.forEach { $0.stopAccessingSecurityScopedResource() }
+            temporaryURLs.forEach { TemporaryFileStorageService.shared.removeTemporaryFileIfNeeded(at: $0) }
         }
-        lifecycleDelegate = delegate
 
         if let svc = cachedServices[provider.id], svc.canPerform(withItems: items) {
             // For direct service path, explicitly mark service interaction start
@@ -276,13 +313,6 @@ final class QuickShareService: ObservableObject {
         }
     }
 
-    private func stopSharingAccessingURLs() {
-        NSLog("Stopping sharing access to URLs")
-        for url in sharingAccessingURLs {
-            url.stopAccessingSecurityScopedResource()
-        }
-        sharingAccessingURLs.removeAll()
-    }
 // MARK: - SharingServiceDelegate
 
 private class SharingServiceDelegate: NSObject {}
@@ -308,14 +338,20 @@ private class SharingServiceDelegate: NSObject {}
                 await shareFilesOrText([text], using: shareProvider, from: view)
             } else {
                 if let tempTextURL = await TemporaryFileStorageService.shared.createTempFile(for: .text(text)) {
-                    await shareFilesOrText([tempTextURL], using: shareProvider, from: view)
-                    TemporaryFileStorageService.shared.removeTemporaryFileIfNeeded(at: tempTextURL)
+                    await shareFilesOrText([tempTextURL], using: shareProvider, from: view, temporaryURLs: [tempTextURL])
                 } else {
                     await shareFilesOrText([text], using: shareProvider, from: view)
                 }
             }
         } else if !itemsToShare.isEmpty {
-            await shareFilesOrText(itemsToShare, using: shareProvider, from: view)
+            // 从暂存区拖到按钮上传的，传完同样移出去。
+            let paths = Set(itemsToShare.compactMap { ($0 as? URL)?.standardizedFileURL.path })
+            await shareFilesOrText(itemsToShare, using: shareProvider, from: view) {
+                guard shareProvider.id == QuickShareProvider.airDropId else { return }
+                let shelf = ShelfStateViewModel.shared
+                let sent = shelf.items.filter { $0.fileURL.map { paths.contains($0.standardizedFileURL.path) } ?? false }
+                withAnimation(.smooth) { shelf.removeShared(sent) }
+            }
         }
     }
 

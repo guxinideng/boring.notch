@@ -18,10 +18,8 @@ struct ContentView: View {
     @EnvironmentObject var vm: BoringViewModel
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     @ObservedObject var musicManager = MusicManager.shared
-    @ObservedObject var batteryModel = BatteryStatusViewModel.shared
     @ObservedObject var brightnessManager = BrightnessManager.shared
     @ObservedObject var volumeManager = VolumeManager.shared
-    @ObservedObject var notificationManager = SystemNotificationManager.shared
     /// Which entry of the closed-notch activity stack is on top.
     @State private var activityIndex: Int = 0
     @State private var hoverTask: Task<Void, Never>?
@@ -38,6 +36,12 @@ struct ContentView: View {
     @Namespace var albumArtNamespace
 
     @Default(.showNotHumanFace) var showNotHumanFace
+    @StateObject private var dustStage = DustStage()
+    @ObservedObject private var idleDust = IdleDustModel.shared
+    @ObservedObject private var countdown = CountdownModel.shared
+    @StateObject private var strip = FullscreenStrip()
+    @ObservedObject private var eventReminder = EventReminderModel.shared
+    @Default(.countdownStyle) private var countdownStyle
 
     // Use standardized animations from StandardAnimations enum
     private let animationSpring = StandardAnimations.interactive
@@ -57,10 +61,8 @@ struct ContentView: View {
         return effectiveHeight / 38.0
     }
 
-    /// Compact mode gets a rounder opened shape (35 vs 19) — at its smaller
-    /// size the standard radius reads square rather than pill-like.
     private var openedInsets: (top: CGFloat, bottom: CGFloat) {
-        Defaults[.compactMode] ? compactCornerRadiusInsets.opened : cornerRadiusInsets.opened
+        (vm.openFit.flare, cornerRadiusInsets.opened.bottom)
     }
 
     private var topCornerRadius: CGFloat {
@@ -75,6 +77,13 @@ struct ContentView: View {
             return displayClosedNotchHeight > 0 ? baseClosedTop : 0
         }
         return max(0, baseClosedTop * scaleFactor)
+    }
+
+    private var screen: NSScreen? { vm.screenUUID.flatMap { NSScreen.screen(withUUID: $0) } }
+
+    /// 有没有东西露在黑边下面。
+    private var hangsBelowStrip: Bool {
+        vm.notchState == .open || closedExtra != nil || coordinator.shouldShowSneakPeek(on: vm.screenUUID)
     }
 
     private var currentNotchShape: NotchShape {
@@ -96,19 +105,12 @@ struct ContentView: View {
         )
     }
 
-    /// Closed-notch activities, newest first. A notification sits in front of
-    /// music, so an incoming message takes over the display; when it expires
-    /// it drops out of this list on its own and music comes back — no
-    /// explicit "restore previous activity" bookkeeping needed.
+    /// Closed-notch activities.
     private var liveActivities: [LiveActivityItem] {
         var items: [LiveActivityItem] = []
 
-        if let notification = notificationManager.activeNotification {
-            items.append(.notification(notification))
-        }
-
         let musicIsShowing = (!coordinator.expandingView.show || coordinator.expandingView.type == .music)
-            && (musicManager.isPlaying || !musicManager.isPlayerIdle)
+            && musicManager.showsClosedActivity
             && coordinator.musicLiveActivityEnabled
         // The inline song-change peek is drawn inside the music pill, so it
         // has to bring the pill with it even when the persistent live
@@ -120,31 +122,7 @@ struct ContentView: View {
         return items
     }
 
-    /// A notification is a glance, not a workspace — it doesn't need the full
-    /// height the home/shelf tabs are sized for, and stretching to fill it
-    /// just surrounds two lines of text with empty black.
-    /// nil means "size to content".
-    ///
-    /// Compact mode must use nil: this frame bounds hit-testing as well as
-    /// layout, so any value shorter than the content leaves the transport
-    /// row outside the hover region — moving toward the buttons registered
-    /// as a hover-exit and closed the notch. The compact panel's height is
-    /// controlled by its own internal padding instead, which is the honest
-    /// lever anyway.
-    private var openNotchHeight: CGFloat? {
-        if notificationManager.activeNotification != nil { return 132 }
-        return Defaults[.compactMode] ? nil : vm.notchSize.height
-    }
-
-    /// Compact mode drops the tab bar along with the tabs it switches
-    /// between — there's only the player to show, so a switcher would have
-    /// nothing to switch to. Also what keeps the panel narrow, since the
-    /// header spans the full notch width.
-    private var showsHeader: Bool {
-        vm.notchState == .open
-            && notificationManager.activeNotification == nil
-            && !Defaults[.compactMode]
-    }
+    private var showsHeader: Bool { vm.notchState == .open }
 
     /// The activity currently on top of the stack — what the chin has to be
     /// sized for.
@@ -154,10 +132,119 @@ struct ContentView: View {
         return items[min(max(activityIndex, 0), items.count - 1)]
     }
 
+    /// 收起状态下两侧显示的是什么；全屏时即使藏起来了也照样算。
+    private var dustContentKey: String {
+        if let selectedActivity { return selectedActivity.id }
+        if showsCountdownMoon { return "" }
+        return !musicManager.showsClosedActivity && showNotHumanFace ? "\(NotchDust.idlePrefix)\(idleDust.shape.key)" : ""
+    }
+
+    /// 没有播放、也没有别的内容时，右边显示那团细尘。
+    private var showsIdleDust: Bool {
+        !musicManager.showsClosedActivity && (showsCountdownMoon || showNotHumanFace && !idleDust.isTucked)
+    }
+
+    private var dustScene: DustScene {
+        guard vm.notchState == .closed, !showsCountdownMoon else { return .hidden(.other) }
+        if vm.hideOnClosed || vm.isDustGathering { return .hidden(vm.hideOnClosed ? .fullscreen : .gathering) }
+        // 提示加在下面，上面的月亮或封面照样留着。
+        let content = closedLevel == nil ? closedNotchContent : .idle
+        switch content {
+        case .activities, .osd(.music), .face, .idle:
+            if let selectedActivity {
+                return selectedActivity == .music ? .cover : .hidden(.other)
+            }
+            // 收起以后仍算在场，再出来时是从刘海里飘出来，而不是凭空出现。
+            guard !musicManager.showsClosedActivity, showNotHumanFace, !coordinator.expandingView.show else {
+                return .hidden(.other)
+            }
+            return .shape(idleDust.shape)
+        default:
+            return .hidden(.other)
+        }
+    }
+
+    /// 收起时正在调的音量或亮度。
+    private var closedLevel: (kind: LevelKind, value: Double)? {
+        guard vm.notchState == .closed, !Defaults[.inlineOSD], coordinator.shouldShowSneakPeek(on: vm.screenUUID) else { return nil }
+        let state = coordinator.sneakPeekState(for: vm.screenUUID)
+        return LevelKind(state.type).map { ($0, Double(state.value)) }
+    }
+
+    /// 收起时刘海下面多出来的那一行，同一时间只放一样。
+    private enum ClosedExtra: Equatable {
+        case level, reminder, countdown, peek
+
+        /// 正等着人点，鼠标碰到时不能把整个刘海展开。
+        var keepsClosed: Bool { self == .reminder }
+    }
+
+    private var closedExtra: ClosedExtra? {
+        guard vm.notchState == .closed, !coordinator.helloAnimationRunning, !shouldDisplayNowPlayingFallbackNotice else { return nil }
+        if closedLevel != nil { return .level }
+        if eventReminder.alert != nil { return .reminder }
+        if canPeek, isHovering { return .peek }
+        guard countdown.phase != .off, activeCountdownStyle != .moon else { return nil }
+        // 全屏时不打扰，快到点了才出来；就在全屏里开始的，一直看得见。
+        return vm.hideOnClosed && !countdown.isEnding && !countdown.startedInFullscreen && !countdown.isFlashing ? nil : .countdown
+    }
+
+    /// 右边正显示着日程的圆圈：鼠标移上来先拉下一小块说接下来是什么，点一下或往下滑才展开成日历。
+    private var canPeek: Bool {
+        guard vm.notchState == .closed, countdown.phase == .off, !vm.hideOnClosed, showsIdleDust,
+              idleDust.nextEvent != nil, case .countdown = idleDust.shape else { return false }
+        return true
+    }
+
+    private var staysClosed: Bool { closedExtra?.keepsClosed == true || (countdown.isDone && vm.notchState == .closed) }
+
+    private var activeCountdownStyle: CountdownStyle {
+        countdownStyle.resolved(isMusicShowing: !liveActivities.isEmpty || vm.hideOnClosed)
+    }
+
+    private var showsCountdownMoon: Bool { countdown.phase != .off && activeCountdownStyle == .moon }
+
+    @ViewBuilder
+    private func closedExtraRow(_ extra: ClosedExtra) -> some View {
+        let width = vm.closedNotchSize.width + 76
+        Group {
+            switch extra {
+            case .level:
+                EmptyView()
+            case .reminder:
+                if let alert = eventReminder.alert {
+                    if alert.kind == .task {
+                        TaskReminderRow(
+                            alert: alert, fuse: eventReminder.fuse, isCompleted: eventReminder.isCompleted,
+                            isSnoozing: eventReminder.isSnoozing, snoozedMinutes: eventReminder.snoozedMinutes,
+                            showsNote: eventReminder.showsNote, width: width)
+                            .id(alert.id + "\(alert.shownAt.timeIntervalSince1970)")
+                    } else {
+                        EventReminderRow(event: alert.event, fuse: eventReminder.fuse, width: width)
+                    }
+                }
+            case .peek:
+                if let event = idleDust.nextEvent { EventReminderRow(event: event, width: width) }
+            case .countdown:
+                let style = activeCountdownStyle
+                Group {
+                    if style == .rim {
+                        // 圈画在整个刘海上，这里只留地方和放数字。
+                        if countdown.isEnding { CountdownEndingText(phase: countdown.phase) } else { Color.clear }
+                    } else {
+                        CountdownArt(style: style, phase: countdown.phase, isEnding: countdown.isEnding)
+                    }
+                }
+                .frame(width: width, height: style.height(isEnding: countdown.isEnding))
+            }
+        }
+        .padding(.top, -8)
+        .transition(.opacity)
+    }
+
     private enum ClosedNotchContent: Equatable {
         case hello
         case nowPlayingFallback
-        case batteryStatus
         case osd(SneakContentType)
         case activities([LiveActivityItem])
         case face
@@ -167,11 +254,6 @@ struct ContentView: View {
     private var closedNotchContent: ClosedNotchContent {
         if coordinator.helloAnimationRunning { return .hello }
         if nowPlayingFallbackNoticeActive { return .nowPlayingFallback }
-        if coordinator.expandingView.show,
-           coordinator.expandingView.type == .battery,
-           Defaults[.showPowerStatusNotifications] {
-            return .batteryStatus
-        }
         if coordinator.shouldShowSneakPeek(on: vm.screenUUID) {
             return .osd(coordinator.sneakPeekState(for: vm.screenUUID).type)
         }
@@ -179,9 +261,7 @@ struct ContentView: View {
             return .activities(liveActivities)
         }
         if !coordinator.expandingView.show,
-           !musicManager.isPlaying,
-           musicManager.isPlayerIdle,
-           Defaults[.showNotHumanFace],
+           showsIdleDust,
            !vm.hideOnClosed {
             return .face
         }
@@ -193,17 +273,10 @@ struct ContentView: View {
 
         if shouldDisplayNowPlayingFallbackNotice {
             chinWidth = nowPlayingFallbackNoticeWidth
-        } else if coordinator.expandingView.type == .battery && coordinator.expandingView.show
-            && vm.notchState == .closed && Defaults[.showPowerStatusNotifications] {
-            chinWidth = 640
         } else if vm.notchState == .closed, !vm.hideOnClosed, let activity = selectedActivity {
             // Sized for whichever activity is actually on top, not for
-            // whichever happens to exist — otherwise swiping to music while a
-            // notification is still in the stack leaves the chin at the
-            // notification's width.
+            // whichever happens to exist.
             switch activity {
-            case .notification:
-                chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
             case .music:
                 chinWidth += (2 * max(0, displayClosedNotchHeight - 12) + 20 + 2 * liveActivityEdgeMargin + 2)
                 // The inline song-change peek widens the pill itself, so the
@@ -214,7 +287,7 @@ struct ContentView: View {
                 }
             }
         } else if !coordinator.expandingView.show && vm.notchState == .closed
-            && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace]
+            && showsIdleDust
             && !vm.hideOnClosed {
             chinWidth += (2 * max(0, displayClosedNotchHeight - 12) + 20)
         }
@@ -266,7 +339,32 @@ struct ContentView: View {
                     )
                     .padding([.horizontal, .bottom], vm.notchState == .open ? 12 : 0)
                     .background(.black)
+                    .overlay {
+                        if let level = closedLevel, level.kind.style == .rim {
+                            LevelArt(
+                                style: .rim, kind: level.kind, value: level.value,
+                                corners: (currentNotchShape.topCornerRadius, currentNotchShape.bottomCornerRadius),
+                                scale: LevelStyle.rim.scale)
+                                .transition(.opacity)
+                        } else if closedExtra == .countdown, activeCountdownStyle == .rim {
+                            CountdownArt(
+                                style: .rim, phase: countdown.phase, isEnding: countdown.isEnding,
+                                corners: (currentNotchShape.topCornerRadius, currentNotchShape.bottomCornerRadius))
+                                .transition(.opacity)
+                        }
+                    }
                     .clipShape(currentNotchShape)
+                    .background {
+                        // 一直留着，展开时才会跟着刘海一起长；临时加进来的会直接出现在终点。
+                        if let top = screen?.safeAreaInsets.top, top > 0 {
+                            FullscreenFillets(
+                                strip: top + 1, span: strip.span ?? 0...0, radius: vm.notchState == .open ? openedInsets.top : 10,
+                                topCornerRadius: currentNotchShape.topCornerRadius,
+                                bottomCornerRadius: currentNotchShape.bottomCornerRadius)
+                                .fill(.black)
+                        }
+                    }
+                    .task(id: hangsBelowStrip) { await strip.follow(screen, isHanging: hangsBelowStrip) }
                           .overlay(alignment: .top) {
                               displayClosedNotchHeight.isZero && vm.notchState == .closed ? nil
                         : Rectangle()
@@ -282,14 +380,11 @@ struct ContentView: View {
                     .opacity((isNotchHeightZero && vm.notchState == .closed) ? 0.01 : 1)
 
                 mainLayout
-                    // alignment: .top matters here — without it this frame
-                    // defaults to centering, and shrinking the height for a
-                    // notification (openNotchHeight < vm.notchSize.height)
-                    // then pulls the visible top edge down by half the
-                    // difference instead of staying flush with the window's
-                    // top-anchored origin. That's what read as "the notch
-                    // sits a bit off the top of the screen."
-                    .frame(height: vm.notchState == .open ? openNotchHeight : nil, alignment: .top)
+                    // alignment: .top keeps the content flush with the window's
+                    // top-anchored origin.
+                    .frame(
+                        width: showsHeader && vm.openFit != .standard ? vm.openFit.width : nil,
+                        height: vm.notchState == .open ? vm.notchSize.height : nil, alignment: .top)
                     .conditionalModifier(true) { view in
                         return view
                             .animation(vm.notchState == .open ? StandardAnimations.open : StandardAnimations.close, value: vm.notchState)
@@ -300,14 +395,22 @@ struct ContentView: View {
                             // at once the innermost animation wins, so the
                             // open/close springs below keep precedence.
                             .animation(.smooth(duration: 0.3), value: closedNotchContent)
+                            .animation(.smooth(duration: 0.3), value: closedExtra)
+                            .animation(.smooth(duration: 0.3), value: countdown.isEnding)
                     }
                     .contentShape(Rectangle())
                     .onHover { hovering in
                         handleHover(hovering)
                     }
                     .onTapGesture {
-                        if vm.notchState == .closed && !shouldDisplayNowPlayingFallbackNotice {
-                            doOpen()
+                        guard vm.notchState == .closed, !shouldDisplayNowPlayingFallbackNotice else { return }
+                        switch closedExtra {
+                        case .reminder:
+                            let opensCalendar = eventReminder.alert?.kind != .task
+                            eventReminder.dismiss()
+                            if opensCalendar { doOpen() }
+                        default:
+                            if countdown.isDone { countdown.stop() } else { doOpen() }
                         }
                     }
                     .conditionalModifier(Defaults[.enableGestures] && !shouldDisplayNowPlayingFallbackNotice) { view in
@@ -334,35 +437,23 @@ struct ContentView: View {
                     .onReceive(NotificationCenter.default.publisher(for: .sharingDidFinish)) { _ in
                         scheduleCloseIfNotHovering(overNotch: vm)
                     }
-                    // A new notification always takes the front of the stack,
-                    // even if the user had swiped away to music.
-                    .onChange(of: notificationManager.activeNotification?.id) { _, newID in
-                        if newID != nil { activityIndex = 0 }
+                    .onReceive(ShelfTrash.shared.$isReleasing.dropFirst().removeDuplicates()) { releasing in
+                        // 消失的过程中鼠标已经移走的，放完再收。
+                        if !releasing, !vm.isMouseHovering() { scheduleCloseIfNotHovering(overNotch: vm) }
                     }
-                    // Activities disappear on their own (a notification
-                    // expires, music stops). Keep the selection in range so
+                    // Activities disappear on their own (music stops). Keep the selection in range so
                     // the stack falls back to whatever is left instead of
                     // pointing past the end.
                     .onChange(of: liveActivities.count) { _, count in
                         if activityIndex >= count { activityIndex = max(count - 1, 0) }
                     }
+                    .onChange(of: vm.isPinned) { _, pinned in
+                        if !pinned { scheduleCloseIfNotHovering(overNotch: vm) }
+                    }
                     .onChange(of: vm.isPopoverActive) { _, _ in
                         scheduleCloseIfNotHovering(overNotch: vm)
                     }
                     .sensoryFeedback(.alignment, trigger: haptics)
-                    .contextMenu {
-                        Button("Settings") {
-                            DispatchQueue.main.async {
-                                SettingsWindowController.shared.showWindow()
-                            }
-                        }
-                        .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
-                        //                    Button("Edit") { // Doesnt work....
-                        //                        let dn = DynamicNotch(content: EditPanelView())
-                        //                        dn.toggle()
-                        //                    }
-                        //                    .keyboardShortcut("E", modifiers: .command)
-                    }
                 if vm.chinHeight > 0 {
                     Rectangle()
                         .fill(Color.black.opacity(0.01))
@@ -380,6 +471,40 @@ struct ContentView: View {
             anchor: .top
         )
         .animation(.smooth, value: gestureProgress)
+        // 画在黑色胶囊外面，细尘才不会被胶囊的边切断。
+        .overlay(alignment: .top) {
+            NotchDustOverlay(dust: vm.dust)
+                // 不跟随 displayClosedNotchHeight：没有刘海的屏幕全屏时它会变小，把细尘压扁。
+                .frame(width: windowSize.width, height: vm.closedNotchSize.height)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .overlay(alignment: .top) {
+            DustStageOverlay(stage: dustStage)
+                .frame(width: windowSize.width, height: vm.closedNotchSize.height)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .onChange(of: computedChinWidth, initial: true) { _, width in
+            dustStage.setCapsuleWidth(width, in: windowSize.width)
+        }
+        .onChange(of: dustScene, initial: true) { _, scene in dustStage.show(scene) }
+        .onChange(of: vm.notchState) { _, _ in idleDust.touch() }
+        .onChange(of: dustContentKey, initial: true) { _, key in
+            vm.dust.contentKey = key
+            guard vm.isDustGathering, !vm.dust.isGathering(key) else { return }
+            // 拼到一半发现内容换了（比如刚停止播放），原来的淡掉，新的从刘海里出来。
+            dustStage.emergeNext()
+            vm.abandonDustGathering()
+        }
+        .onReceive(musicManager.$albumArt) {
+            vm.dust.artwork = $0
+            dustStage.setArtwork($0)
+        }
+        .onReceive(musicManager.$avgColor) {
+            dustStage.setWaveColor(
+                Defaults[.coloredSpectrogram] ? NSColor(Color(nsColor: $0).ensureMinimumBrightness(factor: 0.5)) : .gray)
+        }
         .background(dragDetector)
         .preferredColorScheme(.dark)
         .environmentObject(vm)
@@ -405,7 +530,12 @@ struct ContentView: View {
                 }
 
                 dropInteraction.dropEvent = false
-                if !SharingStateManager.shared.preventNotchClose {
+                // 鼠标还在里面就先不收，可能还要接着拖下一个。
+                while vm.notchState == .open, vm.isMouseHovering() || ShelfTrash.shared.isReleasing {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled else { return }
+                }
+                if vm.notchState == .open, !SharingStateManager.shared.preventNotchClose, !vm.isPinned {
                     vm.close()
                 }
             }
@@ -417,7 +547,8 @@ struct ContentView: View {
         @Bindable var dropInteraction = vm.dropInteraction
 
         VStack(alignment: .leading) {
-            VStack(alignment: .leading) {
+            // 收起时下面那行可能比上面宽，居中才不会把封面挤偏。
+            VStack(alignment: vm.notchState == .closed ? .center : .leading) {
                 if coordinator.helloAnimationRunning {
                     Spacer()
                     HelloAnimation(onFinish: {
@@ -433,34 +564,7 @@ struct ContentView: View {
                        let notice = musicManager.nowPlayingNotice {
                         nowPlayingFallbackNotice(notice)
                             .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-                    } else if coordinator.expandingView.type == .battery && coordinator.expandingView.show
-                        && vm.notchState == .closed && Defaults[.showPowerStatusNotifications] {
-                        HStack(spacing: 0) {
-                            HStack {
-                                Text(batteryModel.statusText)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white)
-                            }
-
-                            Rectangle()
-                                .fill(.black)
-                                .frame(width: vm.closedNotchSize.width + 10)
-
-                            HStack {
-                                BoringBatteryView(
-                                    batteryWidth: 30,
-                                    isCharging: batteryModel.isCharging,
-                                    isInLowPowerMode: batteryModel.isInLowPowerMode,
-                                    isPluggedIn: batteryModel.isPluggedIn,
-                                    levelBattery: batteryModel.levelBattery,
-                                    maxAdapterWatts: batteryModel.maxAdapterWatts,
-                                    isForNotification: true
-                                )
-                            }
-                            .frame(width: 76, alignment: .trailing)
-                        }
-                        .frame(height: displayClosedNotchHeight, alignment: .center)
-                        } else if coordinator.shouldShowSneakPeek(on: vm.screenUUID) && Defaults[.inlineOSD] && (coordinator.sneakPeekState(for: vm.screenUUID).type != .music) && (coordinator.sneakPeekState(for: vm.screenUUID).type != .battery) && vm.notchState == .closed {
+                    } else if coordinator.shouldShowSneakPeek(on: vm.screenUUID) && Defaults[.inlineOSD] && (coordinator.sneakPeekState(for: vm.screenUUID).type != .music) && vm.notchState == .closed {
                            InlineOSD(
                               type: coordinator.binding(for: vm.screenUUID).type,
                               value: coordinator.binding(for: vm.screenUUID).value,
@@ -473,21 +577,16 @@ struct ContentView: View {
                       } else if !liveActivities.isEmpty && vm.notchState == .closed && !vm.hideOnClosed {
                           LiveActivityStack(items: liveActivities, index: $activityIndex) { item in
                               switch item {
-                              case .notification(let notification):
-                                  NotificationLiveActivity(notification: notification)
                               case .music:
                                   MusicLiveActivity()
                                       .frame(alignment: .center)
                               }
                           }
-                      } else if !coordinator.expandingView.show && vm.notchState == .closed && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace] && !vm.hideOnClosed {
-                          BoringFaceAnimation()
+                          .opacity(vm.isDustGathering ? 0 : 1)
+                      } else if !coordinator.expandingView.show && vm.notchState == .closed && showsIdleDust && !vm.hideOnClosed {
+                          idleDustSpace
+                              .opacity(vm.isDustGathering ? 0 : 1)
                        } else if showsHeader {
-                           // No tab bar over a notification: it's a glance,
-                           // not a place to switch between home and shelf —
-                           // and the header spans the full notch width,
-                           // which is what was stretching the whole panel
-                           // out around a short message.
                            BoringHeader()
                                .frame(height: max(38, displayClosedNotchHeight))
                                .opacity(gestureProgress != 0 ? 1.0 - min(abs(gestureProgress) * 0.1, 0.3) : 1.0)
@@ -500,7 +599,22 @@ struct ContentView: View {
                        }
 
                         if coordinator.shouldShowSneakPeek(on: vm.screenUUID) {
-                           if (coordinator.sneakPeekState(for: vm.screenUUID).type != .music) && (coordinator.sneakPeekState(for: vm.screenUUID).type != .battery) && !Defaults[.inlineOSD] && vm.notchState == .closed {
+                           if (coordinator.sneakPeekState(for: vm.screenUUID).type != .music) && !Defaults[.inlineOSD] && vm.notchState == .closed {
+                              if let level = closedLevel, level.kind.style != .plain {
+                                  let size = level.kind.style.size(notchWidth: vm.closedNotchSize.width)
+                                  Group {
+                                      if level.kind.style == .rim {
+                                          Color.clear
+                                      } else {
+                                          LevelArt(style: level.kind.style, kind: level.kind, value: level.value, scale: level.kind.style.scale)
+                                              .frame(width: level.kind.style.artSize.width * level.kind.style.scale)
+                                      }
+                                  }
+                                  .frame(width: size.width, height: size.height)
+                                  .padding(.top, level.kind.style == .rim ? -8 : -6)
+                                  .padding(.bottom, level.kind.style == .rim ? 0 : 8)
+                                  .transition(.opacity)
+                              } else {
                               SystemEventIndicatorModifier(
                                   eventType: coordinator.binding(for: vm.screenUUID).type,
                                   value: coordinator.binding(for: vm.screenUUID).value,
@@ -517,9 +631,12 @@ struct ContentView: View {
                                       }
                                   }
                               )
-                              .padding(.bottom, 10)
+                              .frame(width: closedLevel == nil ? nil : LevelStyle.plain.size(notchWidth: vm.closedNotchSize.width).width - 12)
+                              .padding(.top, closedLevel == nil ? 0 : 2)
+                              .padding(.bottom, closedLevel == nil ? 10 : 14)
                               .padding(.leading, 4)
                               .padding(.trailing, 8)
+                              }
                           }
                            // Old sneak peek music
                            else if coordinator.sneakPeekState(for: vm.screenUUID).type == .music {
@@ -527,7 +644,7 @@ struct ContentView: View {
                                    HStack(alignment: .center) {
                                        Image(systemName: "music.note")
                                        GeometryReader { geo in
-                                           MarqueeText(musicManager.songTitle + " - " + musicManager.artistName, color: Defaults[.playerColorTinting] ? Color(nsColor: musicManager.avgColor).ensureMinimumBrightness(factor: 0.6) : .gray, delayDuration: 1.0, frameWidth: geo.size.width)
+                                           MarqueeText(musicManager.displayTitle + " - " + musicManager.displayArtist, color: Defaults[.playerColorTinting] ? Color(nsColor: musicManager.avgColor).ensureMinimumBrightness(factor: 0.6) : .gray, delayDuration: 1.0, frameWidth: geo.size.width)
                                        }
                                    }
                                    .foregroundStyle(.gray)
@@ -535,52 +652,32 @@ struct ContentView: View {
                                }
                            }
                        }
+                        if let extra = closedExtra, extra != .level {
+                            closedExtraRow(extra)
+                        }
                         }
                       }
-                      .conditionalModifier((coordinator.shouldShowSneakPeek(on: vm.screenUUID) && (coordinator.sneakPeekState(for: vm.screenUUID).type == .music) && vm.notchState == .closed && !vm.hideOnClosed && Defaults[.sneakPeekStyles] == .standard) || (coordinator.shouldShowSneakPeek(on: vm.screenUUID) && (coordinator.sneakPeekState(for: vm.screenUUID).type != .music) && (vm.notchState == .closed))) { view in
+                      .conditionalModifier(closedExtra != nil || (coordinator.shouldShowSneakPeek(on: vm.screenUUID) && (coordinator.sneakPeekState(for: vm.screenUUID).type == .music) && vm.notchState == .closed && !vm.hideOnClosed && Defaults[.sneakPeekStyles] == .standard) || (coordinator.shouldShowSneakPeek(on: vm.screenUUID) && (coordinator.sneakPeekState(for: vm.screenUUID).type != .music) && (vm.notchState == .closed))) { view in
                           view
                               .fixedSize()
                       }
                       .zIndex(1)
             if vm.notchState == .open {
                 VStack {
-                    // An open notch with a live notification is showing the
-                    // reply UI — the usual tabs can wait until it's dismissed.
-                    if let notification = notificationManager.activeNotification {
-                        NotificationExpandedView(notification: notification)
-                            .id(notification.id)
-                    } else if Defaults[.compactMode] {
-                        // Player only — no tab switching, so currentView is
-                        // ignored here rather than offering a shelf the
-                        // compact layout has no room (or tab bar) for.
-                        // 336 = Atoll's 420 base less 20%, which also lands
-                        // within a few points of their Dynamic Island width
-                        // (340) — the tighter of their two compact sizes.
-                        CompactHomeView(
+                    switch coordinator.currentView {
+                    case .home:
+                        NotchHomeView(
                             albumArtNamespace: albumArtNamespace,
-                            horizontalMediaGestureFeedback: horizontalMediaGestureFeedback
+                            horizontalMediaGestureFeedback: horizontalMediaGestureFeedback,
+                            isHoveringMusicArea: $isHoveringMusicArea
                         )
-                        .frame(width: 336)
-                        .onHover { hovering in
-                            isHoveringMusicArea = hovering
-                        }
-                        .onDisappear {
-                            isHoveringMusicArea = false
-                        }
-                    } else {
-                        switch coordinator.currentView {
-                        case .home:
-                            NotchHomeView(
-                                albumArtNamespace: albumArtNamespace,
-                                horizontalMediaGestureFeedback: horizontalMediaGestureFeedback,
-                                isHoveringMusicArea: $isHoveringMusicArea
-                            )
-                        case .shelf:
-                            ShelfView(
-                                dropInteraction: vm.dropInteraction,
-                                animation: vm.animation
-                            )
-                        }
+                    case .shelf:
+                        ShelfView(
+                            dropInteraction: vm.dropInteraction,
+                            animation: vm.animation
+                        )
+                    case .countdown:
+                        CountdownPage(inFullscreen: vm.hideOnClosed)
                     }
                 }
                 .transition(
@@ -641,18 +738,40 @@ struct ContentView: View {
         )
     }
 
-    @ViewBuilder
-    func BoringFaceAnimation() -> some View {
-        HStack {
+    /// 给细尘留出位置；细尘本身由 DustStage 画。左边平时留空，快到点时写还剩几分钟。
+    private var idleDustSpace: some View {
+        let scale = min(1.0, displayClosedNotchHeight / 30.0)
+        return HStack {
             Rectangle()
                 .fill(.black)
                 .frame(width: vm.closedNotchSize.width + 20)
-            let faceScale = min(1.0, displayClosedNotchHeight / 30.0)
-            AnimatedFace(height: 24.0 * faceScale, width: 30.0 * faceScale)
-        }.frame(
-            height: displayClosedNotchHeight,
-            alignment: .center
-        )
+            Color.clear
+                .frame(width: 30 * scale, height: 24 * scale)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { dustStage.setIdleFrame($0) }
+                .overlay {
+                    if showsCountdownMoon {
+                        CountdownArt(style: .moon, phase: countdown.phase, isEnding: countdown.isEnding)
+                            .transition(.opacity)
+                    }
+                }
+        }
+        .frame(height: displayClosedNotchHeight, alignment: .center)
+        .overlay(alignment: .leading) {
+            // 下面已经写着还有多久了，这里不重复。
+            if closedExtra == .peek || eventReminder.alert.map({ $0.kind != .task }) == true {
+                EmptyView()
+            } else if case .countdown(let minutes) = idleDust.shape {
+                Text("\(minutes)m")
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .fixedSize()
+                    .frame(width: 30 * scale)
+                    .contentTransition(.numericText(countsDown: true))
+                    .transition(.opacity)
+            }
+        }
+        .animation(.smooth(duration: 0.4), value: idleDust.shape)
     }
 
     /// True while the song-change peek is expanding the closed pill inline.
@@ -715,6 +834,13 @@ struct ContentView: View {
                     width: scaledArtSize,
                     height: scaledArtSize
                 )
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                    vm.dust.artworkFrame = $0
+                    dustStage.setArtworkFrame($0)
+                }
+                // 细尘拼好封面之前，真正的封面先藏着。
+                .opacity(dustStage.hidesCover ? 0 : 1)
+                .animation(nil, value: dustStage.hidesCover)
                 .offset(x: artVerticalInset - liveActivityEdgeMargin)
 
             Rectangle()
@@ -727,7 +853,7 @@ struct ContentView: View {
                         if coordinator.expandingView.show
                             && coordinator.expandingView.type == .music {
                             MarqueeText(
-                                musicManager.songTitle,
+                                musicManager.displayTitle,
                                 color: Defaults[.coloredSpectrogram]
                                     ? Color(nsColor: musicManager.avgColor) : Color.gray,
                                 delayDuration: 0.4,
@@ -740,7 +866,7 @@ struct ContentView: View {
                             )
                             Spacer(minLength: vm.closedNotchSize.width)
                             // Song Artist
-                            Text(musicManager.artistName)
+                            Text(musicManager.displayArtist)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                                 .frame(width: inlineMusicPeekLabelWidth, alignment: .trailing)
@@ -763,12 +889,15 @@ struct ContentView: View {
 
             HStack {
                 MusicVisualizer(
-                    isPlaying: musicManager.isPlaying,
+                    // 收起前音浪照常动，不先缩成一排小点。
+                    isPlaying: musicManager.showsClosedActivity,
                     tintColor: Defaults[.coloredSpectrogram]
                     ? Color(nsColor: musicManager.avgColor).ensureMinimumBrightness(factor: 0.5)
                     : Color.gray
                 )
                 .frame(width: 18, height: 12)
+                .opacity(dustStage.hidesWave ? 0 : 1)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { dustStage.setWaveFrame($0) }
             }
             .frame(
                 width: max(
@@ -836,6 +965,7 @@ extension ContentView {
                 if self.vm.notchState == .open,
                    !self.isHovering,
                    !self.vm.isPopoverActive,
+                   !self.vm.isPinned,
                    !SharingStateManager.shared.preventNotchClose {
                     self.vm.close()
                 }
@@ -846,19 +976,15 @@ extension ContentView {
     private func handleHover(_ hovering: Bool) {
         if coordinator.firstLaunch { return }
         hoverTask?.cancel()
+        vm.isPointerInside = hovering
+        idleDust.setHovering(hovering)
+        if hovering, vm.notchState == .closed { MenuBarIcons.shared.refresh() }
+        countdown.setHeld(hovering)
+        eventReminder.setHeld(hovering)
 
         if hovering {
             withAnimation(animationSpring) {
                 isHovering = true
-            }
-
-            // Freeze the dismiss countdown the moment the pointer arrives,
-            // not when the notch finishes opening. Opening waits out
-            // minimumHoverDuration plus an animation, and a notification
-            // near the end of its life would expire during that — so it
-            // vanished exactly as the notch opened around it.
-            if notificationManager.activeNotification != nil {
-                notificationManager.holdActive()
             }
 
             if vm.notchState == .closed && Defaults[.enableHaptics] {
@@ -867,6 +993,7 @@ extension ContentView {
 
             guard vm.notchState == .closed,
                   !shouldDisplayNowPlayingFallbackNotice,
+                  !staysClosed, !canPeek,
                   !coordinator.shouldShowSneakPeek(on: vm.screenUUID),
                   Defaults[.openNotchOnHover] else { return }
 
@@ -878,6 +1005,7 @@ extension ContentView {
                     guard self.vm.notchState == .closed,
                           self.isHovering,
                           !self.shouldDisplayNowPlayingFallbackNotice,
+                          !self.staysClosed, !self.canPeek,
                           !self.coordinator.shouldShowSneakPeek(on: self.vm.screenUUID) else { return }
 
                     self.doOpen()
@@ -893,11 +1021,9 @@ extension ContentView {
                         self.isHovering = false
                     }
 
-                    // Pointer left — let the notification age out again.
-                    self.notificationManager.resumeDismiss()
-
                     if self.vm.notchState == .open,
                        !self.vm.isPopoverActive,
+                       !self.vm.isPinned,
                        !SharingStateManager.shared.preventNotchClose {
                         self.vm.close()
                     }
@@ -909,7 +1035,7 @@ extension ContentView {
     // MARK: - Gesture Handling
 
     private func handleDownGesture(translation: CGFloat, phase: NSEvent.Phase) {
-        guard vm.notchState == .closed else { return }
+        guard vm.notchState == .closed, !staysClosed else { return }
 
         if phase == .ended {
             withAnimation(animationSpring) { gestureProgress = .zero }
@@ -977,7 +1103,8 @@ extension ContentView {
         feedback: CGFloat,
         action: () -> Void
     ) {
-        guard isHorizontalMediaGestureContext else {
+        // 提醒弹着的时候，左右滑是挑时间，不切歌。
+        guard isHorizontalMediaGestureContext, closedExtra != .reminder else {
             resetHorizontalMediaGesture()
             return
         }
@@ -1023,7 +1150,7 @@ extension ContentView {
     private var isHorizontalMediaGestureContext: Bool {
         switch vm.notchState {
         case .closed:
-            guard !vm.hideOnClosed else { return false }
+            guard !vm.hideOnClosed, !staysClosed else { return false }
 
             if coordinator.shouldShowSneakPeek(on: vm.screenUUID) {
                 return coordinator.sneakPeekState(for: vm.screenUUID).type == .music
@@ -1033,12 +1160,9 @@ extension ContentView {
                 return false
             }
 
-            return coordinator.musicLiveActivityEnabled && (musicManager.isPlaying || !musicManager.isPlayerIdle)
+            return coordinator.musicLiveActivityEnabled && musicManager.showsClosedActivity
 
         case .open:
-            if Defaults[.compactMode] {
-                return !musicManager.isPlayerIdle && isHoveringMusicArea
-            }
             return coordinator.currentView == .home && !musicManager.isPlayerIdle && isHoveringMusicArea
         }
     }
@@ -1084,7 +1208,7 @@ struct GeneralDropTargetDelegate: DropDelegate {
 }
 
 #Preview {
-    let vm = BoringViewModel(camera: CameraModel())
+    let vm = BoringViewModel()
     vm.open()
     return ContentView()
         .environmentObject(vm)

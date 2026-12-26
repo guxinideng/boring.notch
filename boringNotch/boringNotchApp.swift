@@ -6,9 +6,9 @@
 //
 
 import AVFoundation
+import Combine
 import Defaults
 import KeyboardShortcuts
-import Sparkle
 import SwiftUI
 
 @MainActor
@@ -48,23 +48,8 @@ struct DynamicNotchApp: App {
     @Default(.menubarIcon) var showMenuBarIcon
     @Environment(\.openWindow) var openWindow
 
-    private let sparkleUpdaterDelegate: BoringSparkleUpdaterDelegate
-    let updaterController: SPUStandardUpdaterController
-
     init() {
-        #if DEBUG
-        OTPDetector.runSelfCheck()
-        #endif
-        let sparkleUpdaterDelegate = BoringSparkleUpdaterDelegate()
-        self.sparkleUpdaterDelegate = sparkleUpdaterDelegate
-        updaterController = SPUStandardUpdaterController(
-            startingUpdater: false, updaterDelegate: sparkleUpdaterDelegate, userDriverDelegate: nil)
-        SoftwareUpdateStore.updater = updaterController.updater
-
-        // Initialize the settings window controller with the updater controller
-        SettingsWindowController.shared.setUpdaterController(updaterController)
-
-        let updaterController = self.updaterController
+        // 这是自改版，官方更新装上会盖掉改动，所以没有自动更新
         Task { @MainActor in
             let sourceURL = Bundle.main.bundleURL
             if let destinationURL = LegacyAppBundleMigration.destinationURL(for: sourceURL) {
@@ -80,7 +65,6 @@ struct DynamicNotchApp: App {
                 }
                 NSLog("Failed to migrate legacy Boring Notch app bundle at %@", sourceURL.path)
             }
-            updaterController.startUpdater()
         }
     }
 
@@ -92,7 +76,6 @@ struct DynamicNotchApp: App {
                 }
             }
             .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
-            CheckForUpdatesView(updater: updaterController.updater)
             Button("Restart Boring Notch") {
                 ApplicationRelauncher.restart()
             }
@@ -104,36 +87,16 @@ struct DynamicNotchApp: App {
     }
 }
 
-@MainActor
-enum SoftwareUpdateStore {
-    static var updater: SPUUpdater?
-}
-
-@MainActor
-final class BoringSparkleUpdaterDelegate: NSObject, SPUUpdaterDelegate {
-    func updaterShouldPromptForPermissionToCheck(forUpdates updater: SPUUpdater) -> Bool {
-        false
-    }
-
-    @objc func feedURLString(for updater: SPUUpdater) -> String? {
-        Defaults[.updateChannel].feedURLString
-    }
-
-    @objc func allowedChannels(for updater: SPUUpdater) -> Set<String> {
-        Defaults[.updateChannel].allowedSparkleChannels
-    }
-}
-
 /// App-lifecycle glue: shortcuts, onboarding, termination, observer wiring.
 /// All notch-window / per-screen view-model / drag-detector lifecycle lives
 /// in `NotchWindowManager` (see managers/NotchWindowManager.swift).
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let camera = CameraModel()
     var statusItem: NSStatusItem?
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     var quickShareService = QuickShareService.shared
     var closeNotchTask: Task<Void, Never>?
-    private lazy var windowManager = NotchWindowManager(camera: camera)
+    private var countdownCancellable: AnyCancellable?
+    private lazy var windowManager = NotchWindowManager()
     private var onboardingWindowController: NSWindowController?
     private var screenLockedObserver: Any?
     private var screenUnlockedObserver: Any?
@@ -147,6 +110,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var viewModels: [String: BoringViewModel] { windowManager.viewModels }
     var window: NSWindow? { windowManager.window }
     var vm: BoringViewModel { windowManager.primaryViewModel }
+    /// 每块屏都有刘海时，用鼠标所在的那一块。
+    private var viewModelUnderMouse: BoringViewModel {
+        guard Defaults[.displayMode] == .allDisplays,
+              let uuid = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })?.displayUUID
+        else { return vm }
+        return viewModels[uuid] ?? vm
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return false
@@ -203,8 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        SettingsWindowController.shared.setCamera(camera)
         migrateDisplayModeIfNeeded()
+        _ = MenuBarIcons.shared
 
         NotificationCenter.default.addObserver(
             self,
@@ -280,20 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { [weak self] in
                 guard let self = self else { return }
 
-                let mouseLocation = NSEvent.mouseLocation
-
-                var viewModel = self.vm
-
-                if Defaults[.displayMode] == .allDisplays {
-                    for screen in NSScreen.screens {
-                        if screen.frame.contains(mouseLocation) {
-                            if let uuid = screen.displayUUID, let screenViewModel = self.viewModels[uuid] {
-                                viewModel = screenViewModel
-                                break
-                            }
-                        }
-                    }
-                }
+                let viewModel = self.viewModelUnderMouse
 
                 self.closeNotchTask?.cancel()
                 self.closeNotchTask = nil
@@ -310,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         do {
                             try await Task.sleep(for: .seconds(3))
                             await MainActor.run {
+                                guard viewModel?.isPinned != true else { return }
                                 viewModel?.close()
                             }
                         } catch { }
@@ -321,6 +279,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
+        }
+
+        KeyboardShortcuts.onKeyDown(for: .toggleCountdown) { [weak self] in
+            guard let self else { return }
+            // 刚用快捷键展开过的话，别让那边的定时收起把这一页也收掉。
+            self.closeNotchTask?.cancel()
+            self.closeNotchTask = nil
+            self.viewModelUnderMouse.toggleCountdown()
+        }
+
+        KeyboardShortcuts.onKeyDown(for: .pauseCountdown) { CountdownModel.shared.togglePause() }
+        // 没有倒计时的时候，把这个键还给别的软件。
+        countdownCancellable = CountdownModel.shared.$phase.map { $0 != .off }.removeDuplicates().sink { isOn in
+            if isOn { KeyboardShortcuts.enable(.pauseCountdown) } else { KeyboardShortcuts.disable(.pauseCountdown) }
         }
 
         // Sync notch height with real value on app launch if mode is matchRealNotchSize
@@ -448,7 +420,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.contentView = NSHostingView(
                 rootView: OnboardingView(
                     step: step,
-                    updater: SoftwareUpdateStore.updater,
                     onFinish: {
                         window.orderOut(nil)
 //                        NSApp.setActivationPolicy(.accessory)

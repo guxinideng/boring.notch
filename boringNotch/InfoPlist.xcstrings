@@ -1,0 +1,18 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSLocationUsageDescription" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Your approximate location is used to match the idle stardust to the local weather" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "用你的大致位置查当地天气，让刘海里的星尘跟着天气变" } }
+      }
+    },
+    "NSLocationWhenInUseUsageDescription" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Your approximate location is used to match the idle stardust to the local weather" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "用你的大致位置查当地天气，让刘海里的星尘跟着天气变" } }
+      }
+    }
+  },
+  "version" : "1.0"
+}

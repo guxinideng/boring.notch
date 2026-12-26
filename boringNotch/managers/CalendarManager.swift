@@ -5,6 +5,7 @@
 //  Created by Harsh Vardhan  Goswami  on 08/09/24.
 //
 
+import Combine
 import Defaults
 import EventKit
 import SwiftUI
@@ -59,6 +60,15 @@ final class CalendarManager: ObservableObject {
                 await self.reloadCalendarAndReminderLists()
             }
         }
+    }
+
+    /// 日程、提醒事项或选中的日历变了，不管是在这里改的还是手机同步来的。一阵变化只报一次。
+    var changes: AnyPublisher<Void, Never> {
+        Publishers.Merge3(
+            $events.dropFirst().map { _ in }, $allCalendars.dropFirst().map { _ in },
+            $selectedCalendarIDs.dropFirst().map { _ in })
+            .debounce(for: .seconds(0.3), scheduler: DispatchQueue.main)
+            .eraseToAnyPublisher()
     }
 
     @MainActor
@@ -187,6 +197,12 @@ final class CalendarManager: ObservableObject {
     func updateCurrentDate(_ date: Date) async {
         currentWeekStartDate = Calendar.current.startOfDay(for: date)
         await updateEvents()
+    }
+
+    /// 一次读取一段时间内的日程，不影响当前选中日期的 `events`。
+    func events(from start: Date, to end: Date) async -> [EventModel] {
+        await calendarService.events(
+            from: start, to: end, calendars: selectedCalendars.map { $0.id })
     }
 
     private func updateEvents() async {

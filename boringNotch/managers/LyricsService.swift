@@ -62,13 +62,15 @@ final class LyricsService: ObservableObject {
 
             // Try Apple Music first if applicable
             if let bundleIdentifier = bundleIdentifier, bundleIdentifier.contains(MediaAppBundleID.appleMusic) {
-                if let lyrics = await self.fetchAppleMusicLyrics() {
+                if let lyrics = await self.fetchAppleMusicLyrics(for: title) {
                     guard !Task.isCancelled else { return }
+                    // 本地歌曲的歌词可能自带 [00:00.000] 时间标记，按逐句歌词处理。
+                    let synced = self.parseLRC(lyrics)
                     await MainActor.run {
                         self.currentLyrics = lyrics
-                        self.syncedLyrics = []
+                        self.syncedLyrics = synced
                         self.isFetchingLyrics = false
-                        self.lyricsCache.setObject(LyricsEntry(plain: lyrics, synced: []), forKey: cacheKey as NSString)
+                        self.lyricsCache.setObject(LyricsEntry(plain: lyrics, synced: synced), forKey: cacheKey as NSString)
                     }
                     return
                 }
@@ -79,6 +81,23 @@ final class LyricsService: ObservableObject {
             let webResult = await self.fetchLyricsFromWeb(title: title, artist: artist)
 
             guard !Task.isCancelled else { return }
+
+            // 刚切歌时音乐应用可能还没载入歌词，网上也没找到就过一会儿再问一次。
+            if webResult.plain.isEmpty, bundleIdentifier?.contains(MediaAppBundleID.appleMusic) == true {
+                self.isFetchingLyrics = false
+                for delay in [2, 5] {
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled else { return }
+                    guard let lyrics = await self.fetchAppleMusicLyrics(for: title), !Task.isCancelled else { continue }
+                    let synced = self.parseLRC(lyrics)
+                    self.currentLyrics = lyrics
+                    self.syncedLyrics = synced
+                    self.lyricsCache.setObject(LyricsEntry(plain: lyrics, synced: synced), forKey: cacheKey as NSString)
+                    return
+                }
+                return
+            }
+
             await MainActor.run {
                 self.currentLyrics = webResult.plain
                 self.syncedLyrics = webResult.synced
@@ -130,13 +149,51 @@ final class LyricsService: ObservableObject {
         return (syncedLyrics[idx].text, syncedLyrics[idx].time, endTime)
     }
 
+    struct LyricWindow: Equatable {
+        let current: String
+        let next: String?
+        let startTime: Double
+    }
+
+    /// 某一时刻正在唱的那句和下一句。
+    func lyricWindow(at elapsed: Double) -> LyricWindow? {
+        guard let first = syncedLyrics.first else { return nil }
+        let index = syncedLyrics.lastIndex { $0.time <= elapsed }
+        guard let index else {
+            return LyricWindow(current: first.text, next: syncedLyrics.dropFirst().first?.text, startTime: first.time)
+        }
+        let next = index + 1 < syncedLyrics.count ? syncedLyrics[index + 1].text : nil
+        return LyricWindow(current: syncedLyrics[index].text, next: next, startTime: syncedLyrics[index].time)
+    }
+
     // MARK: - Private Methods
 
     private func cacheKey(title: String, artist: String) -> String {
         "\(normalizedQuery(title))|\(normalizedQuery(artist))"
     }
 
-    private func fetchAppleMusicLyrics() async -> String? {
+    /// 切歌瞬间音乐应用可能还停在上一首，这时拿到的歌词是旧的。
+    /// 所以连歌名一起取回来核对，对不上就稍等再取，绝不把旧歌词记到新歌名下。
+    private func fetchAppleMusicLyrics(for title: String) async -> String? {
+        for delay in [0, 300, 600, 1000, 1500] {
+            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            guard !Task.isCancelled, let reply = await currentAppleMusicLyrics() else { return nil }
+            if Self.isSameTitle(reply.title, title) {
+                return reply.lyrics.isEmpty ? nil : reply.lyrics
+            }
+        }
+        return nil
+    }
+
+    static func isSameTitle(_ lhs: String, _ rhs: String) -> Bool {
+        func clean(_ text: String) -> String {
+            text.precomposedStringWithCompatibilityMapping
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        return clean(lhs) == clean(rhs)
+    }
+
+    private func currentAppleMusicLyrics() async -> (title: String, lyrics: String)? {
         let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: MediaAppBundleID.appleMusic)
         guard !runningApps.isEmpty else { return nil }
 
@@ -145,12 +202,10 @@ final class LyricsService: ObservableObject {
             if it is running then
                 if player state is playing or player state is paused then
                     try
+                        set n to name of current track
                         set l to lyrics of current track
-                        if l is missing value then
-                            return ""
-                        else
-                            return l
-                        end if
+                        if l is missing value then set l to ""
+                        return n & (ASCII character 31) & l
                     on error
                         return ""
                     end try
@@ -165,9 +220,11 @@ final class LyricsService: ObservableObject {
 
         do {
             if let result = try await AppleScriptHelper.execute(script),
-               let lyricsString = result.stringValue,
-               !lyricsString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return lyricsString.trimmingCharacters(in: .whitespacesAndNewlines)
+               let reply = result.stringValue,
+               let separator = reply.firstIndex(of: "\u{1F}") {
+                return (
+                    String(reply[..<separator]),
+                    reply[reply.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines))
             }
         } catch {
             // Fall through to return nil
@@ -284,12 +341,13 @@ final class LyricsService: ObservableObject {
 
     // MARK: - Synced lyrics helpers
 
-    private func parseLRC(_ lrc: String) -> [(time: Double, text: String)] {
+    func parseLRC(_ lrc: String) -> [(time: Double, text: String)] {
         var result: [(Double, String)] = []
         let pattern = #"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
 
-        for lineSub in lrc.split(separator: "\n") {
+        // 音乐应用返回的歌词用 \r 换行，网上的用 \n，两种都要认。
+        for lineSub in lrc.split(whereSeparator: \.isNewline) {
             let line = String(lineSub)
             let nsLine = line as NSString
 
@@ -316,7 +374,11 @@ final class LyricsService: ObservableObject {
             }
         }
 
-        return result.sorted { $0.0 < $1.0 }
+        // 按整首歌判断是不是日文，因为日文歌里也会有全是汉字的句子。
+        let isJapanese = result.contains { $0.1.containsKana }
+        return result
+            .map { ($0.0, isJapanese ? $0.1 : $0.1.simplifiedChinese) }
+            .sorted { $0.0 < $1.0 }
     }
 
     private func normalizedQuery(_ string: String) -> String {

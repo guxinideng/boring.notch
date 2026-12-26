@@ -8,11 +8,14 @@
 import SwiftUI
 import AppKit
 import Defaults
+import UniformTypeIdentifiers
 
 struct ShelfView: View {
     let dropInteraction: DropInteractionState
     let animation: Animation?
     @StateObject var shelfState = ShelfStateViewModel.shared
+    @ObservedObject private var selection = ShelfSelectionModel.shared
+    @ObservedObject private var trash = ShelfTrash.shared
 
     private let spacing: CGFloat = 8
 
@@ -28,9 +31,7 @@ struct ShelfView: View {
                 FileShareView(dropInteraction: dropInteraction)
                     .aspectRatio(1, contentMode: .fit)
                 panel(quickLookService: quickLookService)
-                    .onDrop(of: [.fileURL, .url, .utf8PlainText, .plainText, .data], isTargeted: $interaction.dragDetectorTargeting) { providers in
-                        handleDrop(providers: providers)
-                    }
+                    .onDrop(of: ShelfDropDelegate.types, delegate: ShelfDropDelegate(isTargeted: $interaction.dragDetectorTargeting, perform: handleDrop))
             }
         }
     }
@@ -45,7 +46,8 @@ struct ShelfView: View {
     private func panel(quickLookService: QuickLookService) -> some View {
         RoundedRectangle(cornerRadius: 16)
             .stroke(
-                dropInteraction.dragDetectorTargeting
+                // 拖的是里面自己的文件，就不用提示「可以放进来」。
+                dropInteraction.dragDetectorTargeting && !selection.isDragging
                     ? Color.accentColor.opacity(0.9)
                     : Color.white.opacity(0.1),
                 style: StrokeStyle(lineWidth: 3, lineCap: .round, dash: [10])
@@ -55,6 +57,7 @@ struct ShelfView: View {
                     ShelfBackgroundInteractionView()
                     content(quickLookService: quickLookService)
                         .padding()
+                    ShelfTrashOverlay()
                 }
             }
             .transaction { transaction in
@@ -80,27 +83,43 @@ struct ShelfView: View {
                         .fontWeight(.medium)
                 }
             } else {
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: spacing) {
-                        ForEach(displayedItems) { item in
-                            ShelfItemView(
-                                item: item,
-                                quickLookService: quickLookService,
-                                dropInteraction: dropInteraction
-                            )
-                        }
-                    }
+                ShelfPages(items: displayedItems) { item in
+                    ShelfItemView(
+                        item: item,
+                        quickLookService: quickLookService,
+                        dropInteraction: dropInteraction
+                    )
                 }
                 .padding(-spacing)
-                .scrollIndicators(.never)
-                .onDrop(of: [.fileURL, .url, .utf8PlainText, .plainText, .data], isTargeted: $interaction.dragDetectorTargeting) { providers in
-                    handleDrop(providers: providers)
-                }
+                .onDrop(of: ShelfDropDelegate.types, delegate: ShelfDropDelegate(isTargeted: $interaction.dragDetectorTargeting, perform: handleDrop))
+                // 要删的文件靠过来时，其他的暗下去，不然叠成一团。
+                .opacity(trash.isActive ? 0.25 : 1)
+                .animation(.smooth(duration: 0.3), value: trash.isActive)
             }
         }
         .onAppear {
             shelfState.cleanupInvalidItems()
         }
+    }
+}
+
+private struct ShelfDropDelegate: DropDelegate {
+    static let types: [UTType] = [.fileURL, .url, .utf8PlainText, .plainText, .data]
+
+    @Binding var isTargeted: Bool
+    let perform: ([NSItemProvider]) -> Bool
+
+    func dropEntered(info: DropInfo) { isTargeted = true }
+    func dropExited(info: DropInfo) { isTargeted = false }
+
+    /// 拖自己的文件时不显示绿色加号。
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: ShelfSelectionModel.shared.isDragging ? .move : .copy)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        return perform(info.itemProviders(for: Self.types))
     }
 }
 

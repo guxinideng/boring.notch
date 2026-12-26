@@ -56,6 +56,15 @@ final class MeetingLinkDetectorTests: XCTestCase {
         XCTAssertEqual(detect(location: "https://whereby.com/team")?.provider, .whereby)
     }
 
+    func testChineseMeetingServices() {
+        XCTAssertEqual(
+            detect(notes: "点击链接入会，或添加至会议列表：\nhttps://meeting.tencent.com/dm/AbCdEf\n#腾讯会议：123-456-789")?.provider, .tencent)
+        XCTAssertEqual(detect(location: "https://vc.feishu.cn/j/123456789")?.provider, .feishu)
+        XCTAssertEqual(detect(notes: "入会链接：https://meeting.dingtalk.com/j/abc")?.provider, .dingtalk)
+        // 飞书文档、腾讯网页不是会议。
+        XCTAssertNil(detect(notes: "https://acme.feishu.cn/docx/abc https://docs.qq.com/doc/x"))
+    }
+
     // MARK: - Field priority
 
     func testURLFieldBeatsLocation() {

@@ -13,6 +13,50 @@ import CoreImage
 import CoreGraphics
 import CoreImage.CIFilterBuiltins
 
+/// 从封面里挑最显眼的颜色。整张平均容易把几种颜色混成灰。
+enum VividColor {
+    private static let binCount = 24
+
+    /// 像素是 0～1 的红绿蓝。没有哪种颜色够显眼（比如黑白封面）时返回 nil。
+    static func pick(from pixels: [SIMD3<Double>]) -> SIMD3<Double>? {
+        var weight = [Double](repeating: 0, count: binCount)
+        var count = [Double](repeating: 0, count: binCount)
+        var sum = [SIMD3<Double>](repeating: .zero, count: binCount)
+        for pixel in pixels {
+            let (high, low) = (pixel.max(), pixel.min())
+            guard high > 0.2, (high - low) / high > 0.25 else { continue }
+            let bin = Int(hue(pixel) * Double(binCount)) % binCount
+            // 又艳又亮的像素说了算。
+            let importance = pow((high - low) / high, 1.5) * high
+            weight[bin] += importance
+            count[bin] += 1
+            sum[bin] += pixel * importance
+        }
+        // 一种颜色常跨在两格之间，所以连同左右两格一起看。
+        func around(_ bin: Int) -> [Int] { [(bin + binCount - 1) % binCount, bin, (bin + 1) % binCount] }
+        func total(_ values: [Double], _ bin: Int) -> Double { around(bin).reduce(0) { $0 + values[$1] } }
+        guard let best = (0..<binCount).max(by: { total(weight, $0) < total(weight, $1) }),
+              total(count, best) >= Double(pixels.count) * 0.03 else { return nil }
+        let color = around(best).reduce(SIMD3<Double>.zero) { $0 + sum[$1] } / total(weight, best)
+        // 深色封面里挑出来的也偏深，提到至少一半亮，色相不变。
+        return color * max(1, 0.5 / color.max())
+    }
+
+    /// 0～1，红色在两头。
+    static func hue(_ color: SIMD3<Double>) -> Double {
+        let (high, low) = (color.max(), color.min())
+        guard high > low else { return 0 }
+        let raw = if high == color.x {
+            (color.y - color.z) / (high - low)
+        } else if high == color.y {
+            (color.z - color.x) / (high - low) + 2
+        } else {
+            (color.x - color.y) / (high - low) + 4
+        }
+        return (raw < 0 ? raw + 6 : raw) / 6
+    }
+}
+
 private struct AverageColorComponents: Sendable {
     let red: Double
     let green: Double
@@ -20,6 +64,7 @@ private struct AverageColorComponents: Sendable {
 }
 
 extension NSImage {
+    /// 代表封面的颜色：有显眼的颜色就用它，没有才用平均色。
     @MainActor
     func averageColor() async -> NSColor? {
         guard let cgImage = cgImage(forProposedRect: nil, context: nil, hints: nil) else {
@@ -71,6 +116,14 @@ extension NSImage {
         }
 
         let pointer = data.bindMemory(to: UInt32.self, capacity: totalPixels)
+        let vivid = VividColor.pick(from: (0..<totalPixels).map { index in
+            let color = pointer[index]
+            return SIMD3(Double(color & 0xFF), Double((color >> 8) & 0xFF), Double((color >> 16) & 0xFF)) / 255
+        })
+        if let vivid {
+            return AverageColorComponents(red: vivid.x, green: vivid.y, blue: vivid.z)
+        }
+
         var totalRed: UInt64 = 0
         var totalGreen: UInt64 = 0
         var totalBlue: UInt64 = 0

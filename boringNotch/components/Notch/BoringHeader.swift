@@ -10,13 +10,12 @@ import SwiftUI
 
 struct BoringHeader: View {
     @EnvironmentObject var vm: BoringViewModel
-    @ObservedObject var batteryModel = BatteryStatusViewModel.shared
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     @StateObject var shelfState = ShelfStateViewModel.shared
     var body: some View {
         HStack(spacing: 0) {
             HStack {
-                if (!shelfState.isEmpty || coordinator.alwaysShowTabs) && Defaults[.boringShelf] {
+                if !shelfState.isEmpty && Defaults[.boringShelf] {
                     TabSelectionView()
                 } else if vm.notchState == .open {
                     EmptyView()
@@ -46,56 +45,8 @@ struct BoringHeader: View {
                              accent: coordinator.binding(for: vm.screenUUID).accent
                         )
                             .transition(.scale(scale: 0.8).combined(with: .opacity))
-                    } else {
-                        if Defaults[.showMirror] && coordinator.currentView == .home {
-                            Button(action: {
-                                vm.toggleCameraPreview()
-                            }) {
-                                Capsule()
-                                    .fill(.black)
-                                    .frame(width: 30, height: 30)
-                                    .overlay {
-                                        Image(systemName: "web.camera")
-                                            .foregroundColor(.white)
-                                            .padding()
-                                            .imageScale(.medium)
-                                    }
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                        }
-                        if Defaults[.settingsIconInNotch] {
-                            Button(action: {
-                                DispatchQueue.main.async {
-                                    SettingsWindowController.shared.showWindow()
-                                }
-                            }) {
-                                Capsule()
-                                    .fill(.black)
-                                    .frame(width: 30, height: 30)
-                                    .overlay {
-                                        Image(systemName: "gear")
-                                            .foregroundColor(.white)
-                                            .padding()
-                                            .imageScale(.medium)
-                                    }
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                        }
-                        if Defaults[.showBatteryIndicator] {
-                            BoringBatteryView(
-                                batteryWidth: 30,
-                                isCharging: batteryModel.isCharging,
-                                isInLowPowerMode: batteryModel.isInLowPowerMode,
-                                isPluggedIn: batteryModel.isPluggedIn,
-                                levelBattery: batteryModel.levelBattery,
-                                maxCapacity: batteryModel.maxCapacity,
-                                timeToFullCharge: batteryModel.timeToFullCharge,
-                                timeToDischarge: batteryModel.timeToDischarge,
-                                maxAdapterWatts: batteryModel.maxAdapterWatts,
-                                isForNotification: false
-                            )
-                        }
                     }
+                    PinButton(isPinned: $vm.isPinned, isVisible: vm.isPointerInside)
                 }
             }
             .font(.system(.headline, design: .rounded))
@@ -118,6 +69,30 @@ struct BoringHeader: View {
     }
 }
 
+/// 固定界面的图钉，只在鼠标移到刘海上时出现，平时顶部保持干净。
+struct PinButton: View {
+    @Binding var isPinned: Bool
+    let isVisible: Bool
+
+    var body: some View {
+        Button {
+            withAnimation(.smooth(duration: 0.2)) { isPinned.toggle() }
+        } label: {
+            Image(systemName: isPinned ? "pin.fill" : "pin")
+                .imageScale(.medium)
+                .foregroundColor(isPinned ? .white : Color(white: 0.6))
+                .rotationEffect(.degrees(isPinned ? 0 : 45))
+                .frame(width: 30, height: 30)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .opacity(isVisible ? 1 : 0)
+        .animation(.smooth(duration: 0.2), value: isVisible)
+        .help(isPinned ? "Unpin" : "Keep open")
+        .accessibilityLabel(isPinned ? "Unpin" : "Keep open")
+    }
+}
+
 #Preview {
-    BoringHeader().environmentObject(BoringViewModel(camera: CameraModel()))
+    BoringHeader().environmentObject(BoringViewModel())
 }

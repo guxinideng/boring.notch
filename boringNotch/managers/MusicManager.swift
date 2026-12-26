@@ -63,7 +63,6 @@ final class MusicManager: ObservableObject {
 
     private var controllerCancellables = Set<AnyCancellable>()
     private var averageColorTask: Task<Void, Never>?
-    private var debounceIdleTask: Task<Void, Never>?
     private var availabilityTask: Task<Void, Never>?
     private var runtimeFailureTask: Task<Void, Never>?
     private var runtimeRecoveryTask: Task<Void, Never>?
@@ -79,6 +78,11 @@ final class MusicManager: ObservableObject {
 
     // Active controller
     private var activeController: (any MediaControllerProtocol)?
+    private let browserBridge: BrowserMediaBridge
+    private var browserCancellable: AnyCancellable?
+    private var arbiter = PlaybackArbiter()
+    @Published private(set) var canGoNext = true
+    @Published private(set) var canGoPrevious = true
 
     // Published properties for UI
     @Published var songTitle: String = ""
@@ -87,6 +91,15 @@ final class MusicManager: ObservableObject {
     @Published var isPlaying = false
     @Published var album: String = ""
     @Published var isPlayerIdle: Bool = true
+    /// 收起的刘海两侧要不要显示封面和音浪。一停就收起，不等 isPlayerIdle；
+    /// isPlayerIdle 管展开后是播放器还是日历：在刘海里暂停，播放器一直留着，
+    /// 收起再翻开（settleForOpening）或者播放来源没了，才换成日历。
+    @Published private(set) var showsClosedActivity: Bool = false
+    private var hideClosedActivityTask: Task<Void, Never>?
+    private var pendingClearTask: Task<Void, Never>?
+    /// 网页关掉以后，正等着确认的那个“什么都没放”。
+    private var pendingClearState: PlaybackState?
+    private var fallbackArtworkTask: Task<Void, Never>?
     @Published var animations: BoringAnimations = .init()
     @Published var avgColor: NSColor = .white
     @Published var bundleIdentifier: String?
@@ -124,7 +137,9 @@ final class MusicManager: ObservableObject {
     private var transitionWorkItem: DispatchWorkItem?
 
     // MARK: - Initialization
-    init() {
+    /// browserBridge 只在测试里传入。
+    init(browserBridge: BrowserMediaBridge? = nil) {
+        self.browserBridge = browserBridge ?? BrowserMediaBridge()
         Self.migrateMediaControllerPreferenceIfNeeded()
         preferredMediaController = Defaults[.mediaController]
 
@@ -134,6 +149,37 @@ final class MusicManager: ObservableObject {
         } else {
             activateControllerIfNeeded(preferredMediaController)
         }
+        // 跑测试时会另开一份应用，不能和正在用的抢连接。
+        if browserBridge != nil || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            startBrowserBridge()
+        }
+    }
+
+    private func startBrowserBridge() {
+        browserCancellable = browserBridge.$media.combineLatest(browserBridge.$connectedBrowser)
+            // 等两个值都更新完再处理。
+            .debounce(for: .milliseconds(10), scheduler: DispatchQueue.main)
+            .sink { [weak self] media, connectedBrowser in
+                guard let self else { return }
+                self.arbiter.update(browser: media?.playback, connectedBrowser: connectedBrowser)
+                self.showResolvedPlayback()
+            }
+        browserBridge.start()
+    }
+
+    private func showResolvedPlayback() {
+        let state = arbiter.resolve()
+        let media = arbiter.source == .browser ? browserBridge.media : nil
+        if canGoNext != media?.canNext ?? true { canGoNext = media?.canNext ?? true }
+        if canGoPrevious != media?.canPrevious ?? true { canGoPrevious = media?.canPrevious ?? true }
+        updateFromPlaybackState(state)
+    }
+
+    /// 正在显示网页的播放时，把命令直接发给那个网页。返回 false 表示应该交给系统。
+    private func sendToBrowser(_ name: String, time: Double? = nil) -> Bool {
+        guard arbiter.source == .browser else { return false }
+        browserBridge.send(BrowserMediaCommand(name: name, time: time))
+        return true
     }
 
     private static func migrateMediaControllerPreferenceIfNeeded() {
@@ -148,7 +194,9 @@ final class MusicManager: ObservableObject {
     }
 
     deinit {
-        debounceIdleTask?.cancel()
+        pendingClearTask?.cancel()
+        fallbackArtworkTask?.cancel()
+        hideClosedActivityTask?.cancel()
         availabilityTask?.cancel()
         runtimeFailureTask?.cancel()
         runtimeRecoveryTask?.cancel()
@@ -162,7 +210,9 @@ final class MusicManager: ObservableObject {
         guard !isDestroyed else { return }
         isDestroyed = true
 
-        debounceIdleTask?.cancel()
+        pendingClearTask?.cancel()
+        fallbackArtworkTask?.cancel()
+        hideClosedActivityTask?.cancel()
         availabilityTask?.cancel()
         runtimeFailureTask?.cancel()
         runtimeRecoveryTask?.cancel()
@@ -172,6 +222,8 @@ final class MusicManager: ObservableObject {
         runtimeRecoveryTask = nil
         noticeDismissalTask = nil
         controllerCancellables.removeAll()
+        browserCancellable = nil
+        browserBridge.stop()
         flipWorkItem?.cancel()
         transitionWorkItem?.cancel()
         (activeController as? any NowPlayingRuntimeControlling)?.stopRuntimeStream()
@@ -375,7 +427,8 @@ final class MusicManager: ObservableObject {
                 else {
                     return
                 }
-                self.updateFromPlaybackState(state)
+                self.arbiter.update(system: state)
+                self.showResolvedPlayback()
             }
             .store(in: &controllerCancellables)
 
@@ -393,8 +446,12 @@ final class MusicManager: ObservableObject {
     }
 
     private func resetPublishedPlaybackState() {
-        debounceIdleTask?.cancel()
-        debounceIdleTask = nil
+        arbiter.update(system: nil)
+        pendingClearTask?.cancel()
+        pendingClearState = nil
+        fallbackArtworkTask?.cancel()
+        hideClosedActivityTask?.cancel()
+        showsClosedActivity = false
 
         songTitle = ""
         artistName = ""
@@ -466,8 +523,29 @@ final class MusicManager: ObservableObject {
     }
 
     // MARK: - Update Methods
-    private func updateFromPlaybackState(_ state: PlaybackState) {
+    func updateFromPlaybackState(_ state: PlaybackState) {
         guard state.lastUpdated != .distantPast else { return }
+
+        pendingClearTask?.cancel()
+        pendingClearState = nil
+        // 网页切换视频时，系统会有一两秒什么都不报告。先留着上一个画面，
+        // 过后仍然没有，才算真的停了。
+        if state.title.isEmpty, !state.isPlaying, isPlaying {
+            pendingClearState = state
+            pendingClearTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                self?.pendingClearState = nil
+                self?.applyPlaybackState(state)
+            }
+            return
+        }
+        applyPlaybackState(state)
+    }
+
+    private func applyPlaybackState(_ state: PlaybackState) {
+        let hasNothing = state.title.isEmpty && !state.isPlaying
+        let wasPlaying = isPlaying
 
         if effectiveMediaController == .nowPlaying,
            MediaControllerType(nowPlayingBundleIdentifier: state.bundleIdentifier) != nil,
@@ -481,12 +559,18 @@ final class MusicManager: ObservableObject {
             NSLog("Playback state changed: \(state.isPlaying ? "Playing" : "Paused")")
             withAnimation(.smooth) {
                 self.isPlaying = state.isPlaying
-                self.updateIdleState(state: state.isPlaying)
+                if state.isPlaying { self.isPlayerIdle = false }
+                self.updateClosedActivity(isPlaying: state.isPlaying, immediately: hasNothing)
             }
 
             if state.isPlaying && !state.title.isEmpty && !state.artist.isEmpty {
                 self.updateSneakPeek()
             }
+        }
+
+        // 早就停着，这会儿连播放来源也没了：没什么可接着放的，换成日历。
+        if hasNothing, !playingStateChanged, !isPlayerIdle {
+            withAnimation(.smooth) { isPlayerIdle = true }
         }
 
         // Check for changes in track metadata using last artwork change values
@@ -505,15 +589,11 @@ final class MusicManager: ObservableObject {
 
             if artworkChanged, let artwork = state.artwork {
                 self.updateArtwork(artwork)
+            } else if hasNothing {
+                // 正要收起，封面保持原样，不换成占位图。
             } else if state.artwork == nil {
-                // Try to use app icon if no artwork but track changed
-                if let appIconImage = appIconAsNSImage(for: state.bundleIdentifier) {
-                    self.usingAppIconForArtwork = true
-                    self.updateAlbumArt(newAlbumArt: appIconImage)
-                } else {
-                    self.usingAppIconForArtwork = false
-                    self.updateAlbumArt(newAlbumArt: defaultImage)
-                }
+                self.useFallbackArtwork(
+                    for: state.bundleIdentifier, keepingCurrent: wasPlaying && state.isPlaying)
             }
             self.artworkData = state.artwork
 
@@ -653,7 +733,25 @@ final class MusicManager: ObservableObject {
         DispatchQueue.main.async(execute: workItem)
     }
 
+    /// 没有封面时改用应用图标。换歌时封面常常晚一点才到，先留着旧封面等一等，
+    /// 免得中间闪一下图标。
+    private func useFallbackArtwork(for bundleIdentifier: String, keepingCurrent: Bool) {
+        fallbackArtworkTask?.cancel()
+        fallbackArtworkTask = Task { [weak self] in
+            if keepingCurrent { try? await Task.sleep(for: .seconds(1.5)) }
+            guard !Task.isCancelled, let self, self.artworkData == nil else { return }
+            if let icon = appIconAsNSImage(for: bundleIdentifier) {
+                self.usingAppIconForArtwork = true
+                self.updateAlbumArt(newAlbumArt: icon)
+            } else {
+                self.usingAppIconForArtwork = false
+                self.updateAlbumArt(newAlbumArt: defaultImage)
+            }
+        }
+    }
+
     private func updateArtwork(_ artworkData: Data) {
+        fallbackArtworkTask?.cancel()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
@@ -667,20 +765,41 @@ final class MusicManager: ObservableObject {
         }
     }
 
-    private func updateIdleState(state: Bool) {
-        if state {
-            isPlayerIdle = false
-            debounceIdleTask?.cancel()
+    private func updateClosedActivity(isPlaying: Bool, immediately: Bool) {
+        hideClosedActivityTask?.cancel()
+        if isPlaying {
+            showsClosedActivity = true
+        } else if immediately {
+            showsClosedActivity = false
+            isPlayerIdle = true
         } else {
-            debounceIdleTask?.cancel()
-            debounceIdleTask = Task { [weak self] in
-                guard let self = self else { return }
-                try? await Task.sleep(for: .seconds(Defaults[.waitInterval]))
-                withAnimation {
-                    self.isPlayerIdle = !self.isPlaying
-                }
+            // 拖动进度或缓冲时会瞬间停一下，等 0.4 秒再收，免得闪。
+            hideClosedActivityTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(0.4))
+                guard !Task.isCancelled else { return }
+                withAnimation(.smooth) { self?.showsClosedActivity = false }
             }
         }
+    }
+
+    /// 已经停了却还在等那 0.4 秒的话，马上收起。返回是否真的收了。
+    func settleIfPaused() -> Bool {
+        guard !isPlaying, showsClosedActivity else { return false }
+        hideClosedActivityTask?.cancel()
+        showsClosedActivity = false
+        return true
+    }
+
+    /// 收着的时候已经停了或关了，翻开就直接是日历，不先露一下播放器再换。
+    func settleForOpening() {
+        if let state = pendingClearState {
+            pendingClearTask?.cancel()
+            pendingClearState = nil
+            applyPlaybackState(state)
+        }
+        guard !isPlaying else { return }
+        _ = settleIfPaused()
+        if !isPlayerIdle { isPlayerIdle = true }
     }
 
     private var workItem: DispatchWorkItem?
@@ -697,6 +816,29 @@ final class MusicManager: ObservableObject {
     }
 
     // MARK: - Playback Position Estimation
+    private static let browserPrefixes = [
+        "com.google.Chrome", "com.apple.Safari", "com.microsoft.edgemac", "org.mozilla.firefox",
+        "company.thebrowser", "com.brave.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "org.chromium.Chromium"
+    ]
+
+    /// 正在放的是不是网页视频。网页也能听歌，歌的封面是正方形，那种仍算音乐。
+    var isBrowserVideo: Bool {
+        Self.isBrowserVideo(
+            bundleIdentifier: bundleIdentifier, artworkSize: usingAppIconForArtwork ? nil : albumArt.size)
+    }
+
+    /// artworkSize 为空表示网页没有提供封面。
+    static func isBrowserVideo(bundleIdentifier: String?, artworkSize: CGSize?) -> Bool {
+        guard let bundleIdentifier, browserPrefixes.contains(where: bundleIdentifier.hasPrefix) else { return false }
+        guard let artworkSize, artworkSize.width > 0, artworkSize.height > 0 else { return true }
+        return abs(artworkSize.width / artworkSize.height - 1) > 0.1
+    }
+
+    /// 显示用的歌名和歌手（繁体转简体）。任一含假名就按日文处理，都不转。
+    var displayTitle: String { isJapaneseTrack ? songTitle : songTitle.simplifiedChinese }
+    var displayArtist: String { isJapaneseTrack ? artistName : artistName.simplifiedChinese }
+    private var isJapaneseTrack: Bool { songTitle.containsKana || artistName.containsKana }
+
     func estimatedPlaybackPosition(at date: Date = Date()) -> TimeInterval {
         guard isPlaying else { return min(elapsedTime, songDuration) }
 
@@ -732,18 +874,21 @@ final class MusicManager: ObservableObject {
 
     // MARK: - Public Methods for controlling playback
     func playPause() {
+        if sendToBrowser("toggle") { return }
         Task {
             await activeController?.togglePlay()
         }
     }
 
     func play() {
+        if sendToBrowser("play") { return }
         Task {
             await activeController?.play()
         }
     }
 
     func pause() {
+        if sendToBrowser("pause") { return }
         Task {
             await activeController?.pause()
         }
@@ -762,24 +907,28 @@ final class MusicManager: ObservableObject {
     }
 
     func togglePlay() {
+        if sendToBrowser("toggle") { return }
         Task {
             await activeController?.togglePlay()
         }
     }
 
     func nextTrack() {
+        if sendToBrowser("next") { return }
         Task {
             await activeController?.nextTrack()
         }
     }
 
     func previousTrack() {
+        if sendToBrowser("previous") { return }
         Task {
             await activeController?.previousTrack()
         }
     }
 
     func seek(to position: TimeInterval) {
+        if sendToBrowser("seek", time: position) { return }
         Task {
             await activeController?.seek(to: position)
         }
@@ -797,6 +946,8 @@ final class MusicManager: ObservableObject {
         }
     }
     func openMusicApp() {
+        // 先让扩展切到正在播的那个标签页，再把浏览器带到前面。
+        _ = sendToBrowser("focus")
         guard let bundleID = bundleIdentifier else {
             Log.music.error("Error: appBundleIdentifier is nil")
             return

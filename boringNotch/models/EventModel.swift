@@ -82,6 +82,23 @@ extension EventModel {
 
     var attendance: AttendanceStatus { if case .event(let attendance) = type { return attendance } else { return .unknown } }
 
+    /// 前几天就到期、还没勾掉的提醒事项。
+    func isOverdueReminder(today: Date) -> Bool {
+        type == .reminder(completed: false) && start < today
+    }
+
+    /// 正在进行的日程，全天的和拒绝了的不算。
+    func isOngoing(now: Date) -> Bool {
+        guard case .event(let status) = type, status != .declined, !isAllDay else { return false }
+        return start <= now && end > now
+    }
+
+    /// 已经勾掉的提醒事项，或者已经结束的日程。
+    func isDone(now: Date) -> Bool {
+        if case .reminder(let completed) = type { return completed }
+        return !isAllDay && end <= now
+    }
+
     var isMeeting: Bool { !participants.isEmpty }
 
     func calendarAppURL() -> URL? {

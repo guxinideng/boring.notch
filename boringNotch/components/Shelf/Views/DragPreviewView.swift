@@ -4,6 +4,8 @@ import AppKit
 struct DragPreviewView: View {
     let thumbnail: NSImage?
     let displayName: String
+    /// 在刘海里画的时候不用垫底色。
+    var hasLabelBackground = true
 
     var body: some View {
         VStack(alignment: .center, spacing: 4) {
@@ -20,7 +22,7 @@ struct DragPreviewView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color.accentColor))
+                .background(RoundedRectangle(cornerRadius: 4).fill(.black.opacity(hasLabelBackground ? 0.5 : 0)))
                 .frame(alignment: .top)
         }
         .frame(width: 105)

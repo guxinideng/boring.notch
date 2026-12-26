@@ -22,18 +22,27 @@ final class BoringViewModel: NSObject, ObservableObject {
     var cancellables: Set<AnyCancellable> = []
 
     @Published var hideOnClosed: Bool = true
+    /// 全屏切换时的消散效果。
+    let dust = NotchDust()
+    /// 细尘正在聚拢，真正的内容先藏着，聚好了再露出来。
+    @Published private(set) var isDustGathering: Bool = false
+    private var gatherTimeout: Task<Void, Never>?
 
     @Published var edgeAutoOpenActive: Bool = false
     @Published var isHoveringCalendar: Bool = false
     /// Keeps the open notch alive while a popover is showing.
     @Published var isPopoverActive: Bool = false
+    /// 固定后鼠标移开也不收回；任何一次真正收回都会解除固定。
+    @Published var isPinned: Bool = false
+    /// 鼠标是否在刘海上，用来决定固定按钮要不要显示。
+    @Published var isPointerInside: Bool = false
 
     @Published var screenUUID: String?
 
+    /// 展开时两边停在哪，免得把菜单栏图标切一半。
+    private(set) var openFit = OpenFit.standard
     @Published var notchSize: CGSize = getClosedNotchSize()
     @Published var closedNotchSize: CGSize = getClosedNotchSize()
-
-    let camera: CameraModel
 
     deinit {
         destroy()
@@ -44,9 +53,8 @@ final class BoringViewModel: NSObject, ObservableObject {
         cancellables.removeAll()
     }
 
-    init(screenUUID: String? = nil, camera: CameraModel) {
+    init(screenUUID: String? = nil) {
         animation = animationLibrary.animation
-        self.camera = camera
         self.screenUUID = screenUUID
 
         super.init()
@@ -83,11 +91,44 @@ final class BoringViewModel: NSObject, ObservableObject {
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] shouldHide in
-                withAnimation(.smooth) {
-                    self?.hideOnClosed = shouldHide
-                }
+                MainActor.assumeIsolated { self?.setHiddenWhenClosed(shouldHide) }
             }
             .store(in: &cancellables)
+    }
+
+    @MainActor
+    func setHiddenWhenClosed(_ hidden: Bool) {
+        if notchState == .closed {
+            if hidden, dust.dissolve() {
+                // 细尘已经盖在原位，真正的内容要立刻撤走，不能再播一遍收缩动画。
+                isDustGathering = false
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { hideOnClosed = true }
+                return
+            }
+            if !hidden, hideOnClosed {
+                // 已经停了、只是还没来得及收起的播放器，不要先拼回来再撤掉。
+                if MusicManager.shared.settleIfPaused() { dust.contentKey = "" }
+                isDustGathering = dust.gather { [weak self] in self?.isDustGathering = false }
+                gatherTimeout?.cancel()
+                // 万一屏幕中途熄灭、动画没走完，也不能让内容一直藏着。
+                gatherTimeout = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(NotchDust.gatherDuration + 1))
+                    guard !Task.isCancelled, let self, self.isDustGathering else { return }
+                    self.isDustGathering = false
+                    self.dust.cancel()
+                }
+            }
+        }
+        withAnimation(.smooth) { hideOnClosed = hidden }
+    }
+
+    @MainActor
+    func abandonDustGathering() {
+        gatherTimeout?.cancel()
+        dust.abandon()
+        isDustGathering = false
     }
 
     // Computed property for effective notch height
@@ -122,44 +163,6 @@ final class BoringViewModel: NSObject, ObservableObject {
         return max(0, menuBarHeight - currentHeight)
     }
 
-    func toggleCameraPreview() {
-        switch camera.state {
-        case .running, .interrupted:
-            camera.stopSession()
-        case .stopped, .unavailable, .failed:
-            if camera.cameraAvailable {
-                camera.startSession()
-            }
-
-        case .permissionDenied:
-            DispatchQueue.main.async {
-                NSApp.setActivationPolicy(.regular)
-                NSApp.activate(ignoringOtherApps: true)
-
-                let alert = NSAlert()
-                alert.messageText = NSLocalizedString("Camera Access Required", comment: "Camera permission alert title")
-                alert.informativeText = NSLocalizedString("Please allow camera access in System Settings.", comment: "Camera permission alert message")
-                alert.addButton(withTitle: NSLocalizedString("Open Settings", comment: "Button title that opens app or system settings"))
-                alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel button title"))
-
-                if alert.runModal() == .alertFirstButtonReturn {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-
-                NSApp.setActivationPolicy(.accessory)
-                NSApp.deactivate()
-            }
-
-        case .permissionRequired:
-            camera.requestAccess()
-
-        case .requestingPermission, .starting:
-            break
-        }
-    }
-
     func isMouseHovering(position: NSPoint = NSEvent.mouseLocation) -> Bool {
         let screenFrame = getScreenFrame(screenUUID)
         if let frame = screenFrame {
@@ -176,8 +179,14 @@ final class BoringViewModel: NSObject, ObservableObject {
     func open() -> Bool {
         guard !coordinator.firstLaunch, notchState != .open else { return false }
 
-        self.notchSize = openNotchSize
+        MainActor.assumeIsolated {
+            MusicManager.shared.settleForOpening()
+            openFit = MenuBarIcons.shared.fit(on: screenUUID.flatMap { NSScreen.screen(withUUID: $0) })
+        }
+        self.notchSize = CGSize(width: openFit.width, height: openNotchSize.height)
         self.notchState = .open
+        isDustGathering = false
+        MainActor.assumeIsolated { dust.cancel() }
 
         // Force music information update when notch is opened
         MusicManager.shared.forceUpdate()
@@ -186,29 +195,31 @@ final class BoringViewModel: NSObject, ObservableObject {
     }
 
     func close() {
+        // 删掉的文件还没散完，放完再收。
+        if ShelfTrash.shared.isReleasing { return }
         // Do not close while a share picker or sharing service is active
         if SharingStateManager.shared.preventNotchClose {
             return
         }
-        // The camera is on-demand: the notch closing always ends capture.
-        // Intent clears too, so no recovery path can reopen it while closed.
-        camera.stopSession()
         self.notchSize = getClosedNotchSize(screenUUID: self.screenUUID)
         self.closedNotchSize = self.notchSize
         self.notchState = .closed
         self.isPopoverActive = false
+        self.isPinned = false
         if self.coordinator.shouldShowSneakPeek(on: self.screenUUID) {
             self.coordinator.toggleSneakPeek(status: false, type: .music, targetScreenUUID: self.screenUUID)
         }
         self.edgeAutoOpenActive = false
 
         // Set the current view to shelf if it contains files and the user enables openShelfByDefault
-        // Otherwise, if the user has not enabled openLastShelfByDefault, set the view to home
-        if Defaults[.boringShelf] && !ShelfStateViewModel.shared.isEmpty && Defaults[.openShelfByDefault] {
-            coordinator.currentView = .shelf
-        } else if !coordinator.openLastTabByDefault {
-            coordinator.currentView = .home
-        }
+        // Otherwise set the view to home
+        coordinator.currentView = Self.viewAfterClosing(
+            opensShelf: Defaults[.boringShelf] && !ShelfStateViewModel.shared.isEmpty && Defaults[.openShelfByDefault])
+    }
+
+    /// 收起后回到主页（倒计时那一页也不记住）；暂存区有文件且开了默认打开时回到暂存区。
+    static func viewAfterClosing(opensShelf: Bool) -> NotchViews {
+        opensShelf ? .shelf : .home
     }
 
     func closeHello() {

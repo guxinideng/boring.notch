@@ -44,6 +44,8 @@ final class BNLunarBrightnessEvent: NSObject, NSSecureCoding {
 
 @objc protocol BoringNotchXPCHelperProtocol {
     func isAccessibilityAuthorized(with reply: @escaping (Bool) -> Void)
+    /// 菜单栏上每一项占的位置，每四个数一组：左、右、上、下。
+    func menuBarItemSpans(frontmost: Int32, with reply: @escaping ([Double]) -> Void)
     func migrateLegacyAppBundle(from sourcePath: String, to destinationPath: String, with reply: @escaping (Bool) -> Void)
     func requestAccessibilityAuthorization()
     func ensureAccessibilityAuthorization(_ promptIfNeeded: Bool, with reply: @escaping (Bool) -> Void)
@@ -57,13 +59,11 @@ final class BNLunarBrightnessEvent: NSObject, NSSecureCoding {
     func startLunarEventStream(with reply: @escaping (Bool) -> Void)
     func stopLunarEventStream()
     func setLunarOSDHidden(_ hide: Bool, with reply: @escaping (Bool) -> Void)
-    func startNotificationWatching(with reply: @escaping (Bool) -> Void)
-    func stopNotificationWatching()
-    func setNotificationFilter(_ bundleIDs: [String], allApps: Bool)
+    func performTrackpadTick(with reply: @escaping (Bool) -> Void)
+    func setDarkAppearance(_ dark: Bool, with reply: @escaping (Bool) -> Void)
+    func setAppIcon(_ png: Data, with reply: @escaping (Bool) -> Void)
+    func setLaunchAtLogin(_ enabled: Bool, with reply: @escaping (Bool) -> Void)
+    func launchesAtLogin(with reply: @escaping (Bool) -> Void)
 }
 
-@objc protocol BoringNotchXPCHelperDelegate {
-    func notificationDidAppear(_ payload: [String: String])
-}
-
-@objc protocol BoringNotchXPCAppDelegate: BoringNotchXPCHelperLunarListener, BoringNotchXPCHelperDelegate {}
+@objc protocol BoringNotchXPCAppDelegate: BoringNotchXPCHelperLunarListener {}

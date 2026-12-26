@@ -6,27 +6,21 @@
 //  Dynamic Island / Lock Screen activity stack: the newest activity takes
 //  the front, older ones sit behind it, and the user can swipe between them.
 //
-//  Transient activities (a notification) auto-expire and reveal whatever was
-//  underneath (music), so an incoming message interrupts the now-playing
-//  display for a beat and then hands it back on its own.
-//
 
 import Defaults
 import SwiftUI
 
 /// One entry in the closed-notch stack.
 ///
-/// Deliberately excludes the momentary HUDs — volume/brightness OSD and the
-/// battery pill. Those are interrupts, not activities: they take over for
+/// Deliberately excludes the momentary HUDs — volume/brightness OSD.
+/// Those are interrupts, not activities: they take over for
 /// ~1.5s and aren't something you'd want to swipe back to, which is also how
 /// iOS separates them from live activities.
 enum LiveActivityItem: Identifiable, Equatable {
-    case notification(SystemNotification)
     case music
 
     var id: String {
         switch self {
-        case .notification(let notification): "notification-\(notification.id)"
         case .music: "music"
         }
     }
@@ -100,8 +94,8 @@ struct LiveActivityStack<Content: View>: View {
 }
 
 private extension Array {
-    /// The stack's contents change out from under the selection (a
-    /// notification expires, music stops), so every read is bounds-checked
+    /// The stack's contents change out from under the selection (music
+    /// stops), so every read is bounds-checked
     /// rather than trusting an index that was valid a frame ago.
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil

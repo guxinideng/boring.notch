@@ -13,6 +13,8 @@ import UniformTypeIdentifiers
 struct FileShareView: View {
     let dropInteraction: DropInteractionState
     @StateObject private var quickShare = QuickShareService.shared
+    @ObservedObject private var shelf = ShelfStateViewModel.shared
+    @ObservedObject private var selection = ShelfSelectionModel.shared
     @Default(.quickShareProvider) var quickShareProvider: String
 
     @State private var hostView: NSView?
@@ -84,12 +86,19 @@ struct FileShareView: View {
                         .animation(.spring(response: 0.36, dampingFraction: 0.7), value: dropInteraction.dropZoneTargeting)
                 }
 
-                Text(selectedProvider.id)
+                Text(LocalizedStringKey(selectedProvider.id))
                     .font(.system(.headline, design: .rounded))
                     .foregroundColor(.white.opacity(0.8))
                     .multilineTextAlignment(.center)
+
+                if !shelf.isEmpty {
+                    let count = itemsToShare.count
+                    Text(verbatim: selection.hasSelection ? "传选中的 \(count) 项" : "传全部 \(count) 项")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.5))
+                }
             }
-            .padding(18)
+            .padding(shelf.isEmpty ? 18 : 10)
 
             // Loading overlay
             if isProcessing || quickShare.isPickerOpen {
@@ -113,8 +122,16 @@ struct FileShareView: View {
         await quickShare.shareDroppedFiles(providers, using: selectedProvider, from: hostView)
     }
 
+    private var itemsToShare: [ShelfItem] {
+        QuickShareService.itemsToShare(from: shelf.items, selected: selection.selectedIDs)
+    }
+
     private func handleClick() async {
-        await quickShare.showFilePicker(for: selectedProvider, from: hostView)
+        if shelf.isEmpty {
+            await quickShare.showFilePicker(for: selectedProvider, from: hostView)
+        } else {
+            await quickShare.shareShelfItems(itemsToShare, using: selectedProvider, from: hostView)
+        }
     }
 }
 

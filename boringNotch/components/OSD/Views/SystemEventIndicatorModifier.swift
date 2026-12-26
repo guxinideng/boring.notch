@@ -18,7 +18,9 @@ struct SystemEventIndicatorModifier: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            OSDIconView(eventType: eventType, icon: icon, value: value, accent: accent)
+            if eventType == .mic {
+                OSDIconView(eventType: eventType, icon: icon, value: value, accent: accent)
+            }
             if eventType != .mic {
                 DraggableProgressBar(value: $value, onChange: sendEventBack, accentColor: accent)
                 if Defaults[.showClosedNotchOSDPercentage] {

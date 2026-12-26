@@ -23,33 +23,6 @@ enum MusicControlButton: String, CaseIterable, Identifiable, Codable, Defaults.S
 
     var id: String { rawValue }
 
-    /// Shuffle and media output round out the default row. The previous
-    /// default left two empty slots, so a fresh install showed only three
-    /// transport buttons with dead space either side.
-    static let defaultLayout: [MusicControlButton] = [
-        .shuffle,
-        .previous,
-        .playPause,
-        .next,
-        .mediaOutput
-    ]
-
-    static let minSlotCount: Int = 3
-    static let maxSlotCount: Int = 5
-
-    static let pickerOptions: [MusicControlButton] = [
-        .shuffle,
-        .previous,
-        .playPause,
-        .next,
-        .repeatMode,
-        .favorite,
-        .volume,
-        .goBackward,
-        .goForward,
-        .mediaOutput
-    ]
-
     var label: String {
         switch self {
         case .shuffle:
@@ -86,38 +59,5 @@ enum MusicControlButton: String, CaseIterable, Identifiable, Codable, Defaults.S
         default:
             return label
         }
-    }
-
-    var iconName: String {
-        switch self {
-        case .shuffle:
-            return "shuffle"
-        case .previous:
-            return "backward.fill"
-        case .playPause:
-            return "playpause"
-        case .next:
-            return "forward.fill"
-        case .repeatMode:
-            return "repeat"
-        case .volume:
-            return "speaker.wave.2.fill"
-        case .favorite:
-            return "heart"
-        case .goBackward:
-            return "gobackward.15"
-        case .goForward:
-            return "goforward.15"
-        case .mediaOutput:
-            // Placeholder for the settings picker; the live button swaps in
-            // the actual route's glyph (Mac / headphones / AirPods).
-            return "macbook"
-        case .none:
-            return ""
-        }
-    }
-
-    var prefersLargeScale: Bool {
-        self == .playPause
     }
 }

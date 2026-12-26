@@ -8,12 +8,10 @@
 import AppKit
 import SwiftUI
 import Defaults
-import Sparkle
 
 class SettingsWindowController: NSWindowController {
     static let shared = SettingsWindowController()
-    private var updaterController: SPUStandardUpdaterController?
-    private var camera: CameraModel?
+    private var quitKeyMonitor: Any?
 
     private init() {
         let window = NSWindow(
@@ -26,27 +24,31 @@ class SettingsWindowController: NSWindowController {
         super.init(window: window)
 
         setupWindow()
+        interceptQuitKey()
+    }
+
+    /// 设置开着时按 ⌘Q 只关设置，刘海继续运行。真要退出，用「退出应用」按钮或菜单栏图标。
+    private func interceptQuitKey() {
+        quitKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.window?.isVisible == true, Self.isQuitKey(event) else { return event }
+            self.close()
+            return nil
+        }
+    }
+
+    static func isQuitKey(_ event: NSEvent) -> Bool {
+        event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command
+            && event.charactersIgnoringModifiers?.lowercased() == "q"
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func setUpdaterController(_ controller: SPUStandardUpdaterController) {
-        self.updaterController = controller
-        // Recreate the content view with the proper updater controller
-        setupWindow()
-    }
-
-    func setCamera(_ camera: CameraModel) {
-        self.camera = camera
-        setupWindow()
-    }
-
     private func setupWindow() {
-        guard let window, let camera else { return }
+        guard let window else { return }
 
-        window.title = "Boring Notch Settings"
+        window.title = String(localized: "Boring Notch Settings")
         window.titlebarAppearsTransparent = false
         window.titleVisibility = .visible
         window.toolbarStyle = .unified
@@ -63,16 +65,26 @@ class SettingsWindowController: NSWindowController {
         window.isRestorable = true
         window.identifier = NSUserInterfaceItemIdentifier("BoringNotchSettingsWindow")
 
-        // Create the SwiftUI content
-        let settingsView = SettingsView(updaterController: updaterController, camera: camera)
-        let hostingView = NSHostingView(rootView: settingsView)
-        window.contentView = hostingView
-
         // Handle window closing
         window.delegate = self
     }
 
+    /// 打开时才装上内容，关掉就清空。不然窗口藏着，里面会动的预览还在一直画，白白费电。
+    private func installContent() {
+        guard let window, !(window.contentView is NSHostingView<SettingsView>) else { return }
+        let frame = window.frame
+        window.contentView = NSHostingView(rootView: SettingsView())
+        window.setFrame(frame, display: false)
+    }
+
+    private func removeContent() {
+        guard let window, window.contentView is NSHostingView<SettingsView> else { return }
+        window.contentView = NSView()
+    }
+
     func showWindow() {
+        installContent()
+
         // Set app to regular mode first
         NSApp.setActivationPolicy(.regular)
 
@@ -105,6 +117,7 @@ class SettingsWindowController: NSWindowController {
 
     private func relinquishFocus() {
         window?.orderOut(nil)
+        removeContent()
 
         // Set app back to accessory mode immediately
         NSApp.setActivationPolicy(.accessory)

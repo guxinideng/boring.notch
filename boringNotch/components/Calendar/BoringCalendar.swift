@@ -583,6 +583,11 @@ struct EventListView: View {
     @Environment(\.openURL) private var openURL
     @ObservedObject private var calendarManager = CalendarManager.shared
     let events: [EventModel]
+    /// 在已结束的日程下面标注“已结束”（空闲主页使用）。
+    var showsEndedLabel: Bool = false
+    /// 用连续回弹的滚动代替 List（空闲主页使用）。
+    var usesElasticScroll: Bool = false
+    var scrollsToRelevantEvent: Bool = true
     @Default(.autoScrollToNextEvent) private var autoScrollToNextEvent
     @Default(.showFullEventTitles) private var showFullEventTitles
     @State private var hoveredEventID: String?
@@ -606,16 +611,34 @@ struct EventListView: View {
         Self.filteredEvents(events: events)
     }
 
-    private func scrollToRelevantEvent(proxy: ScrollViewProxy) {
+    /// 今天的顺序：做完的在最上面，然后是全天的日程，再往下都是还没做的。
+    /// 打开时停在 `focus` 那一条，上面的往上翻才看得到。
+    static func arranged(_ events: [EventModel], now: Date) -> (rows: [EventModel], focus: EventModel?) {
+        let done = events.filter { $0.isDone(now: now) }
+        let rest = events.filter { !$0.isDone(now: now) }
+        let allDay = rest.filter { $0.isAllDay && !$0.type.isReminder }
+        let open = rest.filter { !$0.isAllDay || $0.type.isReminder }
+        return (done + allDay + open, open.first ?? allDay.first)
+    }
+
+    private var relevantEvent: EventModel? {
+        guard scrollsToRelevantEvent else { return nil }
         let now = Date()
+        // 有过期没勾的，就停在最上面，别滑过去。
+        let today = Calendar.current.startOfDay(for: now)
+        if let overdue = filteredEvents.first(where: { $0.isOverdueReminder(today: today) }) { return overdue }
         // Determine a single target using preferred search order:
         // 1) first non-all-day upcoming/in-progress event
         // 2) first all-day event
         // 3) last event (fallback)
-        let nonAllDayUpcoming = filteredEvents.first(where: { !$0.isAllDay && $0.end > now })
+        let nonAllDayUpcoming = filteredEvents.first(where: { !$0.isAllDay && $0.end > now && !$0.isDone(now: now) })
         let firstAllDay = filteredEvents.first(where: { $0.isAllDay })
         let lastEvent = filteredEvents.last
-        guard let target = nonAllDayUpcoming ?? firstAllDay ?? lastEvent else { return }
+        return nonAllDayUpcoming ?? firstAllDay ?? lastEvent
+    }
+
+    private func scrollToRelevantEvent(proxy: ScrollViewProxy) {
+        guard !usesElasticScroll, let target = relevantEvent else { return }
 
         Task { @MainActor in
             withTransaction(Transaction(animation: nil)) {
@@ -626,41 +649,28 @@ struct EventListView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
+            Group {
+                if usesElasticScroll {
+                    elasticList
+                } else {
+                    plainList
+                }
+            }
+            .onAppear {
+                scrollToRelevantEvent(proxy: proxy)
+            }
+            .onChange(of: filteredEvents) { _, _ in
+                scrollToRelevantEvent(proxy: proxy)
+            }
+        }
+        Spacer(minLength: 0)
+    }
+
+    private var plainList: some View {
             List {
                 ForEach(filteredEvents) { event in
-                    Button(action: {
-                        if let link = event.meetingLink, Defaults[.joinMeetingOnEventTap] {
-                            openURL(link.url)
-                        } else if let url = event.calendarAppURL() {
-                            openURL(url)
-                        }
-                    }) {
-                        eventRow(event, isHovered: hoveredEventID == event.id)
-                    }
-                    .id(event.id)
+                    eventButton(event)
                     .padding(.leading, -5)
-                    .buttonStyle(PlainButtonStyle())
-                    .onHover { hovering in
-                        // Guarded: moving between adjacent rows fires the new row's
-                        // enter before the old row's exit, so an unguarded nil would
-                        // clear the wrong row.
-                        if hovering {
-                            hoveredEventID = event.id
-                        } else if hoveredEventID == event.id {
-                            hoveredEventID = nil
-                        }
-                    }
-                    .contextMenu {
-                        if let url = event.calendarAppURL() {
-                            Button("Open in Calendar") { openURL(url) }
-                        }
-                        if let link = event.meetingLink {
-                            Button("Copy Meeting Link") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(link.url.absoluteString, forType: .string)
-                            }
-                        }
-                    }
                     .listRowSeparator(.automatic)
                     .listRowSeparatorTint(.gray.opacity(0.2))
                     .listRowBackground(Color.clear)
@@ -670,14 +680,83 @@ struct EventListView: View {
             .scrollIndicators(.never)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
-            .onAppear {
-                scrollToRelevantEvent(proxy: proxy)
+    }
+
+    private func eventButton(_ event: EventModel) -> some View {
+        Button(action: {
+            if let link = event.meetingLink, Defaults[.joinMeetingOnEventTap] {
+                openURL(link.url)
+            } else if let url = event.calendarAppURL() {
+                openURL(url)
             }
-            .onChange(of: filteredEvents) { _, _ in
-                scrollToRelevantEvent(proxy: proxy)
+        }) {
+            eventRow(event, isHovered: hoveredEventID == event.id)
+        }
+        .id(event.id)
+        .buttonStyle(PlainButtonStyle())
+        .onHover { hovering in
+            // Guarded: moving between adjacent rows fires the new row's
+            // enter before the old row's exit, so an unguarded nil would
+            // clear the wrong row.
+            if hovering {
+                hoveredEventID = event.id
+            } else if hoveredEventID == event.id {
+                hoveredEventID = nil
             }
         }
-        Spacer(minLength: 0)
+        .contextMenu {
+            if let url = event.calendarAppURL() {
+                Button("Open in Calendar") { openURL(url) }
+            }
+            if let link = event.meetingLink {
+                Button("Copy Meeting Link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(link.url.absoluteString, forType: .string)
+                }
+            }
+        }
+    }
+
+    /// 弹性滚动版本：上下留白放在内容里，停在两端时文字不会落进虚化区。
+    private var elasticList: some View {
+        let today = scrollsToRelevantEvent ? Self.arranged(filteredEvents, now: Date()) : nil
+        let rows = today?.rows ?? filteredEvents
+        // 全做完了，就停在最后一条。
+        let focusedID = today.map { ($0.focus ?? $0.rows.last)?.id } ?? nil
+        return ElasticScroll(pinsFocus: today?.focus != nil) {
+            VStack(spacing: 0) {
+                ForEach(rows) { event in
+                    eventButton(event)
+                        .padding(.vertical, 4)
+                        .background {
+                            if event.id == focusedID {
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: ElasticScrollFocusKey.self,
+                                        value: geo.frame(in: .named("ElasticScrollContent")).minY)
+                                }
+                            }
+                        }
+                    if event.id != rows.last?.id {
+                        Rectangle()
+                            .fill(Color.gray.opacity(0.2))
+                            .frame(height: 1)
+                            .padding(.leading, 7)
+                    }
+                }
+            }
+            .padding(.vertical, 12)
+            .padding(.trailing, 8)
+        }
+    }
+
+    private func subtitle(for event: EventModel) -> String? {
+        var parts: [String] = []
+        if let location = event.location, !location.isEmpty { parts.append(location) }
+        if showsEndedLabel, !event.isAllDay, event.eventStatus == .ended {
+            parts.append(String(localized: "Ended"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func eventRow(_ event: EventModel, isHovered: Bool) -> some View {
@@ -711,7 +790,13 @@ struct EventListView: View {
                             .lineLimit(showFullEventTitles ? nil : 1)
                         Spacer(minLength: 0)
                         VStack(alignment: .trailing, spacing: 4) {
-                            if event.isAllDay {
+                            if event.isOverdueReminder(today: Calendar.current.startOfDay(for: .now)) {
+                                // 从前几天挪过来的，写上原来是哪天。
+                                Text(event.start, format: .dateTime.month().day())
+                                    .foregroundColor(Color(white: 0.65))
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            } else if event.isAllDay {
                                 Text("All-day")
                                     .font(.caption)
                                     .fontWeight(.medium)
@@ -724,12 +809,8 @@ struct EventListView: View {
                             }
                         }
                     }
-                    .opacity(
-                        isCompleted
-                            ? 0.4
-                            : event.start < Date.now && Calendar.current.isDateInToday(event.start)
-                                ? 0.6 : 1.0
-                    )
+                    // 没做的都是亮的，过了点也一样；只有做完的才变暗。
+                    .opacity(isCompleted ? 0.4 : 1)
                 }
                 .padding(.vertical, 4)
             )
@@ -748,8 +829,8 @@ struct EventListView: View {
                             .foregroundColor(.white)
                             .lineLimit(showFullEventTitles ? nil : 2)
 
-                        if let location = event.location, !location.isEmpty {
-                            Text(location)
+                        if let subtitle = subtitle(for: event) {
+                            Text(subtitle)
                                 .font(.caption)
                                 .foregroundColor(Color(white: 0.65))
                                 .lineLimit(1)
@@ -836,5 +917,5 @@ struct ReminderToggle: View {
     CalendarView()
         .frame(width: 215, height: 130)
         .background(.black)
-        .environmentObject(BoringViewModel(camera: CameraModel()))
+        .environmentObject(BoringViewModel())
 }

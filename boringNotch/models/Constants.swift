@@ -341,52 +341,6 @@ enum OSDControlSource: String, CaseIterable, Identifiable, Defaults.Serializable
     }
 }
 
-enum UpdateChannel: String, CaseIterable, Identifiable, Defaults.Serializable {
-    case stable
-    case beta
-    case dev
-
-    var id: String { rawValue }
-
-    static var bundled: UpdateChannel {
-        guard let value = Bundle.main.object(forInfoDictionaryKey: "BNUpdateChannel") as? String,
-              let channel = UpdateChannel(rawValue: value)
-        else {
-            return .stable
-        }
-        return channel
-    }
-
-    static var visibleCases: [UpdateChannel] {
-        // Dev nightlies are intentionally gated away from public stable/beta builds.
-        if bundled == .dev || Defaults[.updateChannel] == .dev {
-            return allCases
-        }
-        return [.stable, .beta]
-    }
-
-    var title: String {
-        switch self {
-        case .stable:
-            return NSLocalizedString("Stable", comment: "Update channel: stable")
-        case .beta:
-            return NSLocalizedString("Beta", comment: "Update channel: beta")
-        case .dev:
-            return NSLocalizedString("Nightly", comment: "Update channel: nightly")
-        }
-    }
-
-    var feedURLString: String {
-        self == .dev
-            ? "https://raw.githubusercontent.com/TheBoredTeam/boring.notch/dev/updater/appcast-dev.xml"
-            : "https://TheBoredTeam.github.io/boring.notch/appcast.xml"
-    }
-
-    var allowedSparkleChannels: Set<String> {
-        self == .stable ? [] : [rawValue]
-    }
-}
-
 enum PreferenceCompatibility {
     /// Runs before Defaults.Key registers its fallback, so a saved false is
     /// distinguishable from a missing value. Keep the old key for older builds.
@@ -414,13 +368,13 @@ extension Defaults.Keys {
     static let automaticallySwitchDisplay = Key<Bool>("automaticallySwitchDisplay", default: true)
     static let followActiveDisplay = Key<Bool>("followActiveDisplay", default: false)
     static let releaseName = Key<String>("releaseName", default: "Dapper Crab 🎩🦀")
-    static let updateChannel = Key<UpdateChannel>("updateChannel", default: UpdateChannel.bundled)
 
     // MARK: Behavior
     static let minimumHoverDuration = Key<TimeInterval>("minimumHoverDuration", default: 0.3)
     static let enableOpeningAnimation = Key<Bool>("enableOpeningAnimation", default: true)
     static let animationSpeedMultiplier = Key<Double>("animationSpeedMultiplier", default: 1.0)
     static let enableHaptics = Key<Bool>("enableHaptics", default: true)
+    static let dayPickerHaptics = Key<Bool>("dayPickerHaptics", default: true)
     static let openNotchOnHover = Key<Bool>("openNotchOnHover", default: true)
     static let extendHoverArea = Key<Bool>("extendHoverArea", default: false)
     static let notchHeightMode = Key<WindowHeightMode>(
@@ -433,17 +387,10 @@ extension Defaults.Keys {
     )
     static let nonNotchHeight = Key<CGFloat>("nonNotchHeight", default: 32)
     static let notchHeight = Key<CGFloat>("notchHeight", default: 32)
-    // static let openLastTabByDefault = Key<Bool>("openLastTabByDefault", default: false)
     static let showOnLockScreen = Key<Bool>("showOnLockScreen", default: false)
     static let hideFromScreenRecording = Key<Bool>("hideFromScreenRecording", default: false)
 
     // MARK: Appearance
-    // static let alwaysShowTabs = Key<Bool>("alwaysShowTabs", default: true)
-    static let showMirror = Key<Bool>("showMirror", default: false)
-    static let isMirrored = Key<Bool>("isMirrored", default: true)
-    static let mirrorShape = Key<MirrorShapeEnum>("mirrorShape", default: MirrorShapeEnum.rectangle)
-    static let mirrorCameraID = Key<String?>("mirrorCameraID", default: nil)
-    static let settingsIconInNotch = Key<Bool>("settingsIconInNotch", default: true)
     static let lightingEffect = Key<Bool>("lightingEffect", default: true)
     static let enableShadow = Key<Bool>("enableShadow", default: true)
     static let cornerRadiusScaling = Key<Bool>("cornerRadiusScaling", default: true)
@@ -452,10 +399,6 @@ extension Defaults.Keys {
     static let tileShowLabels = Key<Bool>("tileShowLabels", default: false)
     static let showCalendar = Key<Bool>("showCalendar", default: false)
     static let hideCompletedReminders = Key<Bool>("hideCompletedReminders", default: true)
-    static let sliderColor = Key<SliderColorEnum>(
-        "sliderUseAlbumArtColor",
-        default: SliderColorEnum.white
-    )
     static let playerColorTinting = Key<Bool>("playerColorTinting", default: true)
 
     // MARK: Gestures
@@ -469,26 +412,9 @@ extension Defaults.Keys {
     static let realtimeAudioWaveform = Key<Bool>("realtimeAudioWaveform", default: false)
     static let enableSneakPeek = Key<Bool>("enableSneakPeek", default: false)
     static let sneakPeekStyles = Key<SneakPeekStyle>("sneakPeekStyles", default: .standard)
-    static let waitInterval = Key<Double>("waitInterval", default: 3)
     static let showShuffleAndRepeat = Key<Bool>("showShuffleAndRepeat", default: false)
     static let enableLyrics = Key<Bool>("enableLyrics", default: false)
     static let showRemainingTime = Key<Bool>("showRemainingTime", default: false)
-    static let showMediaSourceAppIcon = Key<Bool>("showMediaSourceAppIcon", default: true)
-    static let musicControlSlots = Key<[MusicControlButton]>(
-        "musicControlSlots",
-        default: MusicControlButton.defaultLayout
-    )
-    static let musicControlSlotLimit = Key<Int>(
-        "musicControlSlotLimit",
-        default: MusicControlButton.defaultLayout.count
-    )
-
-    // MARK: Battery
-    static let showPowerStatusNotifications = Key<Bool>("showPowerStatusNotifications", default: true)
-    static let showBatteryIndicator = Key<Bool>("showBatteryIndicator", default: true)
-    static let showBatteryPercentage = Key<Bool>("showBatteryPercentage", default: true)
-    static let showPowerStatusIcons = Key<Bool>("showPowerStatusIcons", default: true)
-    static let showChargingWattage = Key<Bool>("showChargingWattage", default: true)
 
     // MARK: Downloads
     static let enableDownloadListener = Key<Bool>("enableDownloadListener", default: true)
@@ -500,20 +426,6 @@ extension Defaults.Keys {
     static let osdReplacement = Key<Bool>(PreferenceCompatibility.migratedKeyName("osdReplacement", from: "hudReplacement"), default: false)
     static let inlineOSD = Key<Bool>(PreferenceCompatibility.migratedKeyName("inlineOSD", from: "inlineHUD"), default: false)
 
-    // MARK: Layout
-    /// Swaps the opened notch for a smaller, player-only layout: no tab
-    /// bar, calendar or mirror. Off by default so existing users keep the
-    /// layout they already have.
-    static let compactMode = Key<Bool>("compactMode", default: false)
-
-    // MARK: Notifications
-    /// Off by default: mirroring banners needs Accessibility access.
-    static let notificationLiveActivity = Key<Bool>("notificationLiveActivity", default: false)
-    static let notificationsFromAllApps = Key<Bool>("notificationsFromAllApps", default: false)
-    static let notificationAllowedApps = Key<Set<String>>(
-        "notificationAllowedApps",
-        default: []
-    )
     static let enableGradient = Key<Bool>("enableGradient", default: false)
     static let systemEventIndicatorShadow = Key<Bool>("systemEventIndicatorShadow", default: false)
     static let systemEventIndicatorUseAccent = Key<Bool>("systemEventIndicatorUseAccent", default: false)

@@ -30,6 +30,12 @@ struct ShelfItemInteractionView<DragPreview: View>: NSViewRepresentable {
     private func update(_ view: InteractionView) {
         view.item = item
         view.dragPreviewProvider = renderDragPreview
+        view.trashImageProvider = {
+            let renderer = ImageRenderer(content: DragPreviewView(
+                thumbnail: viewModel.thumbnail ?? item.icon, displayName: item.displayName, hasLabelBackground: false))
+            renderer.scale = NSScreen.main?.backingScaleFactor ?? 2
+            return renderer.nsImage
+        }
         view.onPrimaryClick = onPrimaryClick
         view.onContextClick = onContextClick
     }
@@ -43,6 +49,8 @@ struct ShelfItemInteractionView<DragPreview: View>: NSViewRepresentable {
     final class InteractionView: NSView, NSDraggingSource, ShelfItemInteractionSurface {
         var item: ShelfItem!
         var dragPreviewProvider: (() -> NSImage)?
+        /// 靠近右边时自己画的那张，大小和拖动的图一样。
+        var trashImageProvider: (() -> NSImage?)?
         var onPrimaryClick: ((NSEvent, NSView) -> Void)?
         var onContextClick: ((NSEvent, NSView) -> Void)?
 
@@ -50,6 +58,9 @@ struct ShelfItemInteractionView<DragPreview: View>: NSViewRepresentable {
         private var mouseDownEvent: NSEvent?
         private var draggedURLs: [URL] = []
         private var draggedItems: [ShelfItem] = []
+        /// 画面接手时，系统跟着鼠标的那张图要先藏起来。
+        private var isImageHidden = false
+        private var dragImage: NSImage?
 
         override func rightMouseDown(with event: NSEvent) {
             onContextClick?(event, self)
@@ -90,9 +101,15 @@ struct ShelfItemInteractionView<DragPreview: View>: NSViewRepresentable {
                 : [item]
 
             draggedItems = itemsToDrag
+            dragImage = nil
+            isImageHidden = false
             let draggingItems = itemsToDrag.compactMap(makeDraggingItem)
 
-            guard !draggingItems.isEmpty else { return }
+            guard !draggingItems.isEmpty, let window else { return }
+            if let dragImage {
+                let frame = window.convertToScreen(convert(NSRect(origin: .zero, size: dragImage.size), to: nil))
+                ShelfTrash.shared.begin(at: window.convertPoint(toScreen: event.locationInWindow), image: trashImageProvider?() ?? dragImage, frame: frame)
+            }
             beginDraggingSession(with: draggingItems, event: event, source: self)
         }
 
@@ -101,6 +118,7 @@ struct ShelfItemInteractionView<DragPreview: View>: NSViewRepresentable {
 
             let draggingItem = NSDraggingItem(pasteboardWriter: writer)
             let image = dragPreviewProvider?() ?? item.icon
+            if dragImage == nil { dragImage = image }
             draggingItem.setDraggingFrame(
                 NSRect(origin: .zero, size: image.size),
                 contents: image
@@ -140,13 +158,9 @@ struct ShelfItemInteractionView<DragPreview: View>: NSViewRepresentable {
             _ session: NSDraggingSession,
             sourceOperationMaskFor context: NSDraggingContext
         ) -> NSDragOperation {
-            if Defaults[.copyOnDrag] {
-                return .copy
-            }
-
             switch context {
             case .outsideApplication:
-                return [.copy, .move]
+                return Defaults[.copyOnDrag] ? .copy : [.copy, .move]
             case .withinApplication:
                 return [.copy, .move, .generic]
             @unknown default:
@@ -158,12 +172,30 @@ struct ShelfItemInteractionView<DragPreview: View>: NSViewRepresentable {
             ShelfSelectionModel.shared.beginDrag()
         }
 
+        func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+            let trash = ShelfTrash.shared
+            trash.drag(to: session.draggingLocation)
+            // 要删的就不用再飞回原来的位置。
+            session.animatesToStartingPositionsOnCancelOrFail = !trash.isArmed
+            setImageHidden(trash.isActive, in: session)
+        }
+
+        private func setImageHidden(_ hidden: Bool, in session: NSDraggingSession) {
+            guard hidden != isImageHidden, let dragImage else { return }
+            isImageHidden = hidden
+            let image = hidden ? NSImage(size: dragImage.size, flipped: false) { _ in true } : dragImage
+            session.enumerateDraggingItems(options: [], for: nil, classes: [NSPasteboardItem.self], searchOptions: [:]) { item, _, _ in
+                item.setDraggingFrame(item.draggingFrame, contents: image)
+            }
+        }
+
         func draggingSession(
             _ session: NSDraggingSession,
             endedAt screenPoint: NSPoint,
             operation: NSDragOperation
         ) {
             ShelfSelectionModel.shared.endDrag()
+            let shouldDelete = ShelfTrash.shared.end(at: session.draggingLocation)
 
             for url in draggedURLs {
                 url.stopAccessingSecurityScopedResource()
@@ -171,7 +203,11 @@ struct ShelfItemInteractionView<DragPreview: View>: NSViewRepresentable {
             }
             draggedURLs.removeAll()
 
-            if Defaults[.autoRemoveShelfItems] && !operation.isEmpty {
+            if shouldDelete {
+                // 只从暂存区删，电脑里的原文件不动。
+                withAnimation(.smooth(duration: 0.25)) { ShelfStateViewModel.shared.removeShared(draggedItems) }
+                ShelfSelectionModel.shared.clear()
+            } else if Defaults[.autoRemoveShelfItems] && !operation.isEmpty {
                 for item in draggedItems {
                     ShelfStateViewModel.shared.remove(item)
                 }

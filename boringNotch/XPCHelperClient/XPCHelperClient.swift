@@ -47,15 +47,9 @@ final class XPCHelperClient: NSObject, ObservableObject {
 
     private func ensureRemoteService() -> RemoteXPCService<BoringNotchXPCHelperProtocol> {
         // Always reuse a live connection — never tear one down to attach a
-        // listener. The exported object below serves *both* callback
-        // protocols from the moment the connection is created, so there's
+        // listener. The exported object below serves the callback
+        // protocol from the moment the connection is created, so there's
         // nothing to re-negotiate.
-        //
-        // This previously invalidated and rebuilt the connection whenever
-        // Lunar/OSD asked for a listener. The helper captures its callback
-        // proxy once, when notification watching starts; invalidating that
-        // connection left it holding a dead proxy, so banners kept being
-        // captured in the helper and silently never arrived in the app.
         if let existing = remoteService {
             notificationDelegate.lunarListener = lunarListener
             helperAvailable = true
@@ -64,7 +58,6 @@ final class XPCHelperClient: NSObject, ObservableObject {
 
         let conn = NSXPCConnection(serviceName: serviceName)
 
-        // One exported object serves both callback protocols.
         notificationDelegate.lunarListener = lunarListener
         conn.exportedInterface = makeAppDelegateInterface()
         conn.exportedObject = notificationDelegate
@@ -248,6 +241,93 @@ final class XPCHelperClient: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Trackpad
+
+    func menuBarItemSpans(frontmost: Int32) async -> [Double] {
+        do {
+            let service = ensureRemoteService()
+            return try await service.withContinuation { service, continuation in
+                service.menuBarItemSpans(frontmost: frontmost) { continuation.resume(returning: $0) }
+            }
+        } catch {
+            lastError = .transport(underlying: error)
+            return []
+        }
+    }
+
+    /// 让触控板轻震一下，返回是否真的驱动了马达。
+    @discardableResult
+    func performTrackpadTick() async -> Bool {
+        do {
+            let service = ensureRemoteService()
+            return try await service.withContinuation { service, continuation in
+                service.performTrackpadTick { success in
+                    continuation.resume(returning: success)
+                }
+            }
+        } catch {
+            lastError = .transport(underlying: error)
+            return false
+        }
+    }
+
+    /// 系统设为「自动」时切换深浅色，返回是否处理好了。
+    func setDarkAppearance(_ dark: Bool) async -> Bool {
+        do {
+            let service = ensureRemoteService()
+            return try await service.withContinuation { service, continuation in
+                service.setDarkAppearance(dark) { success in
+                    continuation.resume(returning: success)
+                }
+            }
+        } catch {
+            lastError = .transport(underlying: error)
+            return false
+        }
+    }
+
+    /// 换应用自己的图标，返回是否换成了。
+    func setAppIcon(_ png: Data) async -> Bool {
+        do {
+            let service = ensureRemoteService()
+            return try await service.withContinuation { service, continuation in
+                service.setAppIcon(png) { success in
+                    continuation.resume(returning: success)
+                }
+            }
+        } catch {
+            lastError = .transport(underlying: error)
+            return false
+        }
+    }
+
+    // MARK: - Launch at Login
+
+    /// 返回改完之后的实际状态。
+    func setLaunchAtLogin(_ enabled: Bool) async -> Bool {
+        do {
+            let service = ensureRemoteService()
+            return try await service.withContinuation { service, continuation in
+                service.setLaunchAtLogin(enabled) { continuation.resume(returning: $0) }
+            }
+        } catch {
+            lastError = .transport(underlying: error)
+            return await launchesAtLogin()
+        }
+    }
+
+    func launchesAtLogin() async -> Bool {
+        do {
+            let service = ensureRemoteService()
+            return try await service.withContinuation { service, continuation in
+                service.launchesAtLogin { continuation.resume(returning: $0) }
+            }
+        } catch {
+            lastError = .transport(underlying: error)
+            return false
+        }
+    }
+
     // MARK: - Screen Brightness
 
     func currentScreenBrightness() async -> Float? {
@@ -371,11 +451,10 @@ final class XPCHelperClient: NSObject, ObservableObject {
     }
 }
 
-// MARK: - Notification Center banners
+// MARK: - XPC callbacks
 
-/// The app's single exported XPC object. Banner pushes are republished as local
-/// notifications; Lunar events are forwarded to whichever listener the OSD code
-/// registered, since both callbacks share one connection.
+/// The app's single exported XPC object. Lunar events are forwarded to whichever
+/// listener the OSD code registered.
 final class NotificationXPCDelegate: NSObject, BoringNotchXPCAppDelegate {
     /// Written on the MainActor (connection setup, `startLunarEventStream`),
     /// read on the XPC connection's private delivery queue. The lock
@@ -406,53 +485,5 @@ final class NotificationXPCDelegate: NSObject, BoringNotchXPCAppDelegate {
         lunarListener?.lunarStreamDidStop(reason)
     }
 
-    func notificationDidAppear(_ payload: [String: String]) {
-        NotificationCenter.default.post(
-            name: .systemNotificationDidAppear, object: nil, userInfo: payload
-        )
-    }
-}
 
-extension XPCHelperClient {
-    nonisolated func startNotificationWatching() async -> Bool {
-        do {
-            let service = await MainActor.run { ensureRemoteService() }
-            return try await service.withContinuation { service, continuation in
-                service.startNotificationWatching { started in
-                    continuation.resume(returning: started)
-                }
-            }
-        } catch {
-            await MainActor.run { self.lastError = .transport(underlying: error) }
-            return false
-        }
-    }
-
-    nonisolated func setNotificationFilter(bundleIDs: Set<String>, allApps: Bool) {
-        Task {
-            let service = await MainActor.run { ensureRemoteService() }
-            do {
-                try await service.withService {
-                    $0.setNotificationFilter(Array(bundleIDs), allApps: allApps)
-                }
-            } catch {
-                await MainActor.run { self.lastError = .transport(underlying: error) }
-            }
-        }
-    }
-
-    nonisolated func stopNotificationWatching() {
-        Task {
-            let service = await MainActor.run { ensureRemoteService() }
-            do {
-                try await service.withService { $0.stopNotificationWatching() }
-            } catch {
-                await MainActor.run { self.lastError = .transport(underlying: error) }
-            }
-        }
-    }
-}
-
-extension Notification.Name {
-    static let systemNotificationDidAppear = Notification.Name("systemNotificationDidAppear")
 }

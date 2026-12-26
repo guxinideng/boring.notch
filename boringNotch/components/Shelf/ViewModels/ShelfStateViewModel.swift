@@ -56,6 +56,12 @@ final class ShelfStateViewModel: ObservableObject {
         items.removeAll { $0.id == item.id }
     }
 
+    /// 传出去的几项移出暂存区。只清暂存区，用户自己的原文件不动。
+    func removeShared(_ shared: [ShelfItem]) {
+        let ids = Set(shared.map(\.id))
+        for item in items where ids.contains(item.id) { remove(item) }
+    }
+
     func updateBookmark(for item: ShelfItem, bookmark: Data) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
         if case .file = items[idx].kind {

@@ -13,6 +13,9 @@ enum MeetingProvider: String, Codable, CaseIterable, Sendable {
     case webex
     case whereby
     case jitsi
+    case tencent
+    case feishu
+    case dingtalk
 
     /// Human-readable name, used in the accessibility label.
     var displayName: String {
@@ -23,6 +26,9 @@ enum MeetingProvider: String, Codable, CaseIterable, Sendable {
         case .webex: return "Webex"
         case .whereby: return "Whereby"
         case .jitsi: return "Jitsi"
+        case .tencent: return "腾讯会议"
+        case .feishu: return "飞书会议"
+        case .dingtalk: return "钉钉会议"
         }
     }
 
@@ -37,6 +43,9 @@ enum MeetingProvider: String, Codable, CaseIterable, Sendable {
         case .webex: return ["webex.com"]
         case .whereby: return ["whereby.com"]
         case .jitsi: return ["meet.jit.si"]
+        case .tencent: return ["meeting.tencent.com", "voovmeeting.com"]
+        case .feishu: return ["vc.feishu.cn", "vc.larksuite.com"]
+        case .dingtalk: return ["meeting.dingtalk.com"]
         }
     }
 

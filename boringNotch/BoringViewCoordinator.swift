@@ -16,7 +16,6 @@ enum SneakContentType {
     case backlight
     case music
     case mic
-    case battery
     case download
 }
 
@@ -36,7 +35,7 @@ enum BrowserType {
 
 struct ExpandedItem {
     var show: Bool = false
-    var type: SneakContentType = .battery
+    var type: SneakContentType = .music
     var value: CGFloat = 0
     var browser: BrowserType = .chromium
 }
@@ -52,25 +51,6 @@ final class BoringViewCoordinator: ObservableObject {
     @AppStorage("firstLaunch") var firstLaunch: Bool = true
     @AppStorage("musicLiveActivityEnabled") var musicLiveActivityEnabled: Bool = true
     @AppStorage("currentMicStatus") var currentMicStatus: Bool = true
-
-    @AppStorage("alwaysShowTabs") var alwaysShowTabs: Bool = true {
-        didSet {
-            if !alwaysShowTabs {
-                openLastTabByDefault = false
-                if ShelfStateViewModel.shared.isEmpty || !Defaults[.openShelfByDefault] {
-                    currentView = .home
-                }
-            }
-        }
-    }
-
-    @AppStorage("openLastTabByDefault") var openLastTabByDefault: Bool = false {
-        didSet {
-            if openLastTabByDefault {
-                alwaysShowTabs = true
-            }
-        }
-    }
 
     // Legacy storage for migration
     @AppStorage("preferred_screen_name") private var legacyPreferredScreenName: String?
@@ -92,7 +72,6 @@ final class BoringViewCoordinator: ObservableObject {
     private var osdReplacementCancellable: AnyCancellable?
     private var boringShelfCancellable: AnyCancellable?
     private var osdSourceCancellables: [AnyCancellable] = []
-    private var notificationLiveActivityCancellable: AnyCancellable?
     private var uiEventCancellable: AnyCancellable?
 
     private init() {
@@ -128,12 +107,8 @@ final class BoringViewCoordinator: ObservableObject {
                     if Defaults[.osdReplacement] {
                         await MediaKeyInterceptor.shared.start(promptIfNeeded: false)
                     }
-                    if Defaults[.notificationLiveActivity] {
-                        await SystemNotificationManager.shared.start()
-                    }
                 } else {
                     MediaKeyInterceptor.shared.stop()
-                    SystemNotificationManager.shared.stop()
                 }
             }
         }
@@ -193,19 +168,6 @@ final class BoringViewCoordinator: ObservableObject {
                 }
             }
 
-        // Observe changes to the notification live activity toggle; it owns
-        // the notification watcher lifecycle.
-        notificationLiveActivityCancellable = Defaults.publisher(.notificationLiveActivity)
-            .sink { change in
-                Task { @MainActor in
-                    if change.newValue {
-                        await SystemNotificationManager.shared.start()
-                    } else {
-                        SystemNotificationManager.shared.stop()
-                    }
-                }
-            }
-
         Task { @MainActor in
             helloAnimationRunning = firstLaunch
 
@@ -213,9 +175,6 @@ final class BoringViewCoordinator: ObservableObject {
                 await MediaKeyInterceptor.shared.start(promptIfNeeded: false)
             }
 
-            if Defaults[.notificationLiveActivity] {
-                await SystemNotificationManager.shared.start()
-            }
             self.applyOSDSources()
         }
     }
