@@ -42,28 +42,28 @@ final class EventReminderModel: ObservableObject {
 
     /// 下面那条线：还剩多少，鼠标停上去就不走了。
     struct Fuse: Equatable {
-        static let length: TimeInterval = 20
-        /// 日程不能一直留着，不然后面的都出不来。
-        static let longestForEvent: TimeInterval = 60
+        /// 自己用的那版定死：日程到点那次 30 秒，其他 20 秒。
+        static func length(for kind: Alert.Kind) -> TimeInterval { kind == .now ? 30 : 20 }
+        /// 公开版由用户选，选几秒就是几秒，0 是一直留到处理。
+        /// 日程不能一直留着，不然后面的都出不来，最多一分钟。
+        static func length(for kind: Alert.Kind, chosen: Double) -> TimeInterval {
+            chosen > 0 ? chosen : kind == .task ? .infinity : 60
+        }
         /// 刚移开鼠标时至少还留这么多，免得马上消失。
-        static let leastAfterHold = 0.2
+        static let leastAfterHold: TimeInterval = 4
 
         var left = 1.0
         var since: Date
         var isRunning = true
         /// 一共走多少秒，无穷大是一直留着。
-        var seconds = Fuse.length
-
-        static func seconds(stay: Double, kind: Alert.Kind) -> TimeInterval {
-            stay > 0 ? stay : kind == .task ? .infinity : longestForEvent
-        }
+        var length: TimeInterval = 20
 
         func fraction(at now: Date) -> Double {
-            isRunning ? min(max(left - now.timeIntervalSince(since) / seconds, 0), 1) : left
+            isRunning ? min(max(left - now.timeIntervalSince(since) / length, 0), 1) : left
         }
 
-        func held(at now: Date) -> Fuse { Fuse(left: fraction(at: now), since: now, isRunning: false, seconds: seconds) }
-        func resumed(at now: Date) -> Fuse { Fuse(left: max(fraction(at: now), Self.leastAfterHold), since: now, seconds: seconds) }
+        func held(at now: Date) -> Fuse { Fuse(left: fraction(at: now), since: now, isRunning: false, length: length) }
+        func resumed(at now: Date) -> Fuse { Fuse(left: max(fraction(at: now), Self.leastAfterHold / length), since: now, length: length) }
     }
 
     /// 要动身的日程提前多久提醒。
@@ -325,7 +325,8 @@ final class EventReminderModel: ObservableObject {
         isSnoozing = false
         snoozedMinutes = nil
         alert = Alert(event: event, kind: kind, shownAt: Date())
-        fuse = Fuse(since: Date(), isRunning: !isHeld, seconds: Fuse.seconds(stay: Defaults[.reminderStay], kind: kind))
+        let length = Edition.isPersonal ? Fuse.length(for: kind) : Fuse.length(for: kind, chosen: Defaults[.reminderStay])
+        fuse = Fuse(since: Date(), isRunning: !isHeld, length: length)
         showsNote = false
         openNote()
         scheduleHide()
@@ -367,6 +368,7 @@ final class EventReminderModel: ObservableObject {
     func complete() {
         guard let alert, alert.kind == .task, !isCompleted else { return }
         isCompleted = true
+        ReminderSound.playTaskDone()
         isSnoozing = false
         snoozedMinutes = nil
         setSnooze(nil, for: alert.id)
@@ -438,8 +440,8 @@ final class EventReminderModel: ObservableObject {
         guard !isCompleted, !isSnoozing else { return }
         hideTask?.cancel()
         guard alert != nil, !isHeld else { return }
-        guard fuse.seconds.isFinite else { return }
-        let rest = fuse.fraction(at: Date()) * fuse.seconds
+        guard fuse.length.isFinite else { return }
+        let rest = fuse.fraction(at: Date()) * fuse.length
         hideTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(rest))
             guard !Task.isCancelled else { return }
@@ -542,7 +544,7 @@ struct FuseLine: View {
     let color: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 60, paused: !fuse.isRunning || !fuse.seconds.isFinite)) { context in
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: !fuse.isRunning || !fuse.length.isFinite)) { context in
             Canvas { canvas, size in
                 let length = size.width * fuse.fraction(at: context.date)
                 guard length > 0.5 else { return }
@@ -568,6 +570,15 @@ final class ReminderSound {
     static let snoozeTicks = EventReminderModel.snoozeMinutes.indices.map { ReminderSound(asset: "SnoozeTick\($0)", volume: 0.22) }
     /// 松手定下来：轻轻落两下，带一点余音。
     static let snoozeSet = ReminderSound(asset: "SnoozeSet", volume: 0.3)
+    /// 勾掉时：系统提示音里的「水滴」，一滴落下。直接读系统里的原声，不带进软件；哪天系统里没有了，就用系统的「瓶子」。
+    static let taskDone = ReminderSound(file: dropletPath, volume: 0.6, fallback: "Bottle")
+    static let dropletPath = "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/AlertTones/EncoreInfinitum/Droplet-EncoreInfinitum.caf"
+
+    /// 弹出来的和日历列表里的，勾掉都响；取消勾选不响。跟着「提醒事项响一声」走，测试时不响。
+    static func playTaskDone() {
+        guard Defaults[.taskReminderSound], !EventReminderModel.shared.isTesting else { return }
+        taskDone.play()
+    }
 
     let sound: NSSound?
     private let volume: Float
@@ -579,6 +590,11 @@ final class ReminderSound {
 
     private init(asset: String, volume: Float) {
         sound = NSDataAsset(name: asset).flatMap { NSSound(data: $0.data) }
+        self.volume = volume
+    }
+
+    private init(file: String, volume: Float, fallback: String) {
+        sound = NSSound(contentsOfFile: file, byReference: false) ?? NSSound(named: fallback)
         self.volume = volume
     }
 

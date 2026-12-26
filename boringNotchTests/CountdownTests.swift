@@ -319,15 +319,16 @@ final class EventReminderTests: XCTestCase {
     /// 只看算法，不写用户的设置。
     func testAdjustableTimes() {
         typealias Fuse = EventReminderModel.Fuse
-        XCTAssertEqual(Fuse.seconds(stay: 30, kind: .task), 30)
-        XCTAssertEqual(Fuse.seconds(stay: 0, kind: .task), .infinity)
-        XCTAssertEqual(Fuse.seconds(stay: 0, kind: .now), 60, "日程一直留着，后面的就出不来了")
+        XCTAssertEqual(Fuse.length(for: .task, chosen: 30), 30)
+        XCTAssertEqual(Fuse.length(for: .task, chosen: 0), .infinity)
+        XCTAssertEqual(Fuse.length(for: .now, chosen: 0), 60, "日程一直留着，后面的就出不来了")
 
-        let short = Fuse(since: now, seconds: 10)
+        let short = Fuse(since: now, length: 10)
         XCTAssertEqual(short.fraction(at: now.addingTimeInterval(5)), 0.5, accuracy: 0.001)
         let resumed = short.held(at: now.addingTimeInterval(5)).resumed(at: now.addingTimeInterval(60))
+        XCTAssertEqual(Fuse.length(for: .now, chosen: 20), 20, "选几秒就是几秒")
         XCTAssertEqual(resumed.fraction(at: now.addingTimeInterval(62)), 0.3, accuracy: 0.001)
-        let forever = Fuse(since: now, seconds: .infinity)
+        let forever = Fuse(since: now, length: .infinity)
         XCTAssertEqual(forever.fraction(at: now.addingTimeInterval(86400)), 1)
 
         for choice in SnoozeChoice.allCases {
@@ -342,6 +343,13 @@ final class EventReminderTests: XCTestCase {
     func testSnoozeSoundsAreBundled() {
         XCTAssertEqual(ReminderSound.snoozeTicks.count, EventReminderModel.snoozeMinutes.count)
         for sound in ReminderSound.snoozeTicks + [.snoozeSet] { XCTAssertNotNil(sound.sound) }
+    }
+
+    /// 勾掉的「水滴」是系统里的文件：软件里读得到，而且读到的就是它，不是备用的「瓶子」。
+    func testTaskDoneUsesSystemDroplet() throws {
+        let sound = try XCTUnwrap(ReminderSound.taskDone.sound)
+        XCTAssertNil(sound.name)
+        XCTAssertEqual(sound.duration, 1.299, accuracy: 0.01)
     }
 
     func testPresence() {
@@ -467,6 +475,12 @@ final class EventReminderTests: XCTestCase {
         XCTAssertEqual(held.resumed(at: now.addingTimeInterval(60)).fraction(at: now.addingTimeInterval(62)), 0.5, accuracy: 0.001)
         let late = fuse.held(at: now.addingTimeInterval(19.9)).resumed(at: now.addingTimeInterval(30))
         XCTAssertEqual(late.left, 0.2)
+        // 日程到点那次留 30 秒，移开鼠标后同样至少再留 4 秒。
+        XCTAssertEqual([.soon, .now, .task].map { EventReminderModel.Fuse.length(for: $0) }, [20, 30, 20])
+        let start = EventReminderModel.Fuse(since: now, length: 30)
+        XCTAssertEqual(start.fraction(at: now.addingTimeInterval(15)), 0.5, accuracy: 0.001)
+        let back = start.held(at: now.addingTimeInterval(29.9)).resumed(at: now.addingTimeInterval(40))
+        XCTAssertEqual(back.left * back.length, 4, accuracy: 0.001)
         XCTAssertEqual(TaskReminderRow.agoText(since: now, now: now.addingTimeInterval(30)), "现在")
         XCTAssertEqual(TaskReminderRow.agoText(since: now, now: now.addingTimeInterval(300)), "5 分钟前")
         XCTAssertEqual(TaskReminderRow.agoText(since: now, now: now.addingTimeInterval(7300)), "2 小时前")

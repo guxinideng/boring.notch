@@ -773,6 +773,7 @@ struct EventListView: View {
                         isOn: Binding(
                             get: { isCompleted },
                             set: { newValue in
+                                if newValue { ReminderSound.playTaskDone() }
                                 Task {
                                     await calendarManager.setReminderCompleted(
                                         reminderID: event.id, completed: newValue
