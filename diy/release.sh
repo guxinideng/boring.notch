@@ -20,7 +20,8 @@ identity=$(security find-identity -v -p codesigning | awk '/Apple Development/{p
 flags=(-project boringNotch.xcodeproj -scheme boringNotch -destination 'platform=macOS,arch=arm64'
   -derivedDataPath "$build" -skipMacroValidation ONLY_ACTIVE_ARCH=YES ARCHS=arm64
   COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= "CODE_SIGN_IDENTITY=$identity"
-  "MARKETING_VERSION=2.8-diy.$number")
+  "MARKETING_VERSION=2.8-diy.$number"
+  BN_PERSONAL=YES) # 自己用的那版，不显示「更多调整」
 
 print "→ 编译 $version"
 xcodebuild build -configuration Release $flags > "$build/build.log" 2>&1 \

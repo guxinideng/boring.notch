@@ -43,23 +43,31 @@ final class EventReminderModel: ObservableObject {
     /// 下面那条线：还剩多少，鼠标停上去就不走了。
     struct Fuse: Equatable {
         static let length: TimeInterval = 20
+        /// 日程不能一直留着，不然后面的都出不来。
+        static let longestForEvent: TimeInterval = 60
         /// 刚移开鼠标时至少还留这么多，免得马上消失。
         static let leastAfterHold = 0.2
 
         var left = 1.0
         var since: Date
         var isRunning = true
+        /// 一共走多少秒，无穷大是一直留着。
+        var seconds = Fuse.length
 
-        func fraction(at now: Date) -> Double {
-            isRunning ? min(max(left - now.timeIntervalSince(since) / Self.length, 0), 1) : left
+        static func seconds(stay: Double, kind: Alert.Kind) -> TimeInterval {
+            stay > 0 ? stay : kind == .task ? .infinity : longestForEvent
         }
 
-        func held(at now: Date) -> Fuse { Fuse(left: fraction(at: now), since: now, isRunning: false) }
-        func resumed(at now: Date) -> Fuse { Fuse(left: max(fraction(at: now), Self.leastAfterHold), since: now) }
+        func fraction(at now: Date) -> Double {
+            isRunning ? min(max(left - now.timeIntervalSince(since) / seconds, 0), 1) : left
+        }
+
+        func held(at now: Date) -> Fuse { Fuse(left: fraction(at: now), since: now, isRunning: false, seconds: seconds) }
+        func resumed(at now: Date) -> Fuse { Fuse(left: max(fraction(at: now), Self.leastAfterHold), since: now, seconds: seconds) }
     }
 
     /// 要动身的日程提前多久提醒。
-    nonisolated static let lead: TimeInterval = 10 * 60
+    nonisolated static var lead: TimeInterval { TimeInterval(Defaults[.eventLeadMinutes]) * 60 }
     /// 说明里最多能写提前多久。
     nonisolated static let longestLead: TimeInterval = 3 * 3600
     /// 这么久没碰键盘鼠标，就当人不在。
@@ -123,7 +131,7 @@ final class EventReminderModel: ObservableObject {
                 self?.wake()
             }
             .store(in: &cancellables)
-        Defaults.publisher(keys: .eventReminder, .taskReminder, options: [])
+        Defaults.publisher(keys: .eventReminder, .taskReminder, .eventLeadMinutes, options: [])
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.wake() }
             .store(in: &cancellables)
@@ -317,7 +325,7 @@ final class EventReminderModel: ObservableObject {
         isSnoozing = false
         snoozedMinutes = nil
         alert = Alert(event: event, kind: kind, shownAt: Date())
-        fuse = Fuse(since: Date(), isRunning: !isHeld)
+        fuse = Fuse(since: Date(), isRunning: !isHeld, seconds: Fuse.seconds(stay: Defaults[.reminderStay], kind: kind))
         showsNote = false
         openNote()
         scheduleHide()
@@ -373,7 +381,7 @@ final class EventReminderModel: ObservableObject {
     }
 
     /// 能推迟多少分钟，第一格是不推迟。
-    nonisolated static let snoozeMinutes = [0, 5, 10, 20]
+    nonisolated static var snoozeMinutes: [Int] { Defaults[.snoozeChoice].minutes }
 
     /// 开始滑，线停下来变成刻度。刚松手又接着滑，就当还没定。
     func beginSnoozing() -> Bool {
@@ -430,7 +438,8 @@ final class EventReminderModel: ObservableObject {
         guard !isCompleted, !isSnoozing else { return }
         hideTask?.cancel()
         guard alert != nil, !isHeld else { return }
-        let rest = fuse.fraction(at: Date()) * Fuse.length
+        guard fuse.seconds.isFinite else { return }
+        let rest = fuse.fraction(at: Date()) * fuse.seconds
         hideTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(rest))
             guard !Task.isCancelled else { return }
@@ -533,7 +542,7 @@ struct FuseLine: View {
     let color: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 60, paused: !fuse.isRunning)) { context in
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: !fuse.isRunning || !fuse.seconds.isFinite)) { context in
             Canvas { canvas, size in
                 let length = size.width * fuse.fraction(at: context.date)
                 guard length > 0.5 else { return }

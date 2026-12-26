@@ -19,8 +19,13 @@ enum IdleShape: Equatable {
     case countdown(minutes: Int)
     case tucked
 
-    static let tuckDelay: TimeInterval = 10 * 60
+    static var tuckDelay: TimeInterval {
+        let minutes = Defaults[.tuckMinutes]
+        return minutes > 0 ? TimeInterval(minutes) * 60 : .infinity
+    }
     static let countdownWindow: TimeInterval = 60 * 60
+    /// 每周重复的日程，圆圈只在最后这么久出现。
+    static let routineWindow: TimeInterval = 10 * 60
 
     /// 快到点最优先，其次是久不用收起，再看天气和是不是夜里。
     static func resolve(
@@ -113,10 +118,11 @@ final class IdleDustModel: ObservableObject {
     private func tick() async {
         // 测试时不弹定位询问，不联网，也不改图标。
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            if Defaults[.showNotHumanFace] { weather.refreshIfNeeded() }
+            // 第一次打开先走完引导，再问定位。
+            if Defaults[.showNotHumanFace], !BoringViewCoordinator.shared.firstLaunch { weather.refreshIfNeeded() }
             refreshIcon()
             // 知道当地日出日落时，带着系统的深浅色一起切。
-            if let outdoors = weather.report?.shape(at: Date()) { appearance.follow(isDaylight: outdoors != .moon) }
+            if Defaults[.followsDaylight], let outdoors = weather.report?.shape(at: Date()) { appearance.follow(isDaylight: outdoors != .moon) }
         }
         if Date().timeIntervalSince(lastEventCheck) >= EventReminderModel.fetchInterval {
             lastEventCheck = Date()
@@ -155,7 +161,8 @@ final class IdleDustModel: ObservableObject {
                 return min(number * (match.3 == "小时" ? 3600 : 60), IdleShape.countdownWindow)
             }
         }
-        return isBusy || event.hasRecurrenceRules ? EventReminderModel.lead : IdleShape.countdownWindow
+        let chosen = TimeInterval(Defaults[.ringMinutes]) * 60
+        return min(isBusy || event.hasRecurrenceRules ? IdleShape.routineWindow : IdleShape.countdownWindow, chosen)
     }
 
     /// 图标只看外面的天气，不管有没有在放歌。

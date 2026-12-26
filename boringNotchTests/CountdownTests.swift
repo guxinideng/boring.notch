@@ -316,6 +316,29 @@ final class EventReminderTests: XCTestCase {
             CalendarChoices.repeatedTitles(in: [calendar("a", "倒数日"), calendar("b", "倒数日"), calendar("c", "课程表")]), ["倒数日"])
     }
 
+    /// 只看算法，不写用户的设置。
+    func testAdjustableTimes() {
+        typealias Fuse = EventReminderModel.Fuse
+        XCTAssertEqual(Fuse.seconds(stay: 30, kind: .task), 30)
+        XCTAssertEqual(Fuse.seconds(stay: 0, kind: .task), .infinity)
+        XCTAssertEqual(Fuse.seconds(stay: 0, kind: .now), 60, "日程一直留着，后面的就出不来了")
+
+        let short = Fuse(since: now, seconds: 10)
+        XCTAssertEqual(short.fraction(at: now.addingTimeInterval(5)), 0.5, accuracy: 0.001)
+        let resumed = short.held(at: now.addingTimeInterval(5)).resumed(at: now.addingTimeInterval(60))
+        XCTAssertEqual(resumed.fraction(at: now.addingTimeInterval(62)), 0.3, accuracy: 0.001)
+        let forever = Fuse(since: now, seconds: .infinity)
+        XCTAssertEqual(forever.fraction(at: now.addingTimeInterval(86400)), 1)
+
+        for choice in SnoozeChoice.allCases {
+            XCTAssertEqual(choice.minutes.count, ReminderSound.snoozeTicks.count)
+            XCTAssertEqual(choice.minutes, choice.minutes.sorted())
+            XCTAssertEqual(choice.minutes.first, 0)
+        }
+        XCTAssertEqual([0, 0.1, 0.3, 0.5, 1].map(TuningSection.nearestHoverDelay), [0, 0, 0.3, 0.6, 0.6])
+        XCTAssertEqual(SnoozeChoice.medium.title, "10、30、60 分钟")
+    }
+
     func testSnoozeSoundsAreBundled() {
         XCTAssertEqual(ReminderSound.snoozeTicks.count, EventReminderModel.snoozeMinutes.count)
         for sound in ReminderSound.snoozeTicks + [.snoozeSet] { XCTAssertNotNil(sound.sound) }

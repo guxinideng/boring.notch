@@ -5,6 +5,7 @@
 //  只用于显示：把繁体中文转成简体。查歌词、核对歌名仍用原文。
 //
 
+import Defaults
 import Foundation
 
 extension String {
@@ -22,6 +23,7 @@ extension String {
 
     /// 繁体转简体；日文原样返回，避免改坏日文汉字。
     var simplifiedChinese: String {
+        guard Defaults[.simplifiesChinese] else { return self }
         if let cached = Self.simplifiedCache.object(forKey: self as NSString) { return cached as String }
         var result = self
         if !containsKana, let converted = applyingTransform(StringTransform("Hant-Hans"), reverse: false) {

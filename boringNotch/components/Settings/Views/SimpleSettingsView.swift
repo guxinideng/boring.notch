@@ -80,6 +80,8 @@ struct SimpleSettingsView: View {
                 Text(verbatim: "通用")
             }
 
+            if !Edition.isPersonal { TuningSection() }
+
             Section {
                 HStack {
                     Text(verbatim: "版本 " + (Bundle.main.releaseVersionNumber ?? "—"))

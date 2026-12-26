@@ -191,6 +191,8 @@ final class BoringViewCoordinator: ObservableObject {
         status: Bool, type: SneakContentType, duration: TimeInterval = 1.5, value: CGFloat = 0,
         icon: String = "", accent: Color? = nil, targetScreenUUID: String? = nil
     ) {
+        // 音量和亮度停多久按设置来。
+        let duration = type == .music ? duration : Defaults[.levelStay]
         if type != .music {
             // close()
             if !Defaults[.osdReplacement] {
