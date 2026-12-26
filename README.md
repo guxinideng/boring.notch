@@ -59,6 +59,7 @@ xattr -dr com.apple.quarantine "/Applications/Boring Notch.app"
 | 日历、提醒事项 | 显示日程，到点提醒 |
 | 定位 | 查当地天气和日出日落 |
 | 辅助功能 | 接管音量和亮度提示，避开菜单栏图标 |
+| 音频录制（可选） | 让声波跟着音乐动，声音不会录下来 |
 | 控制音乐软件 | 读取和控制 Apple Music、Spotify |
 
 软件会连这几个地方：
