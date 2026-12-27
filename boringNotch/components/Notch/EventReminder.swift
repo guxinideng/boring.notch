@@ -791,6 +791,59 @@ private struct SnoozeRuler: View {
     }
 }
 
+/// 划掉用的遮罩：一行一行从左往右露出来，两行的先划完第一行。
+struct StrikeReveal: Shape {
+    var progress: Double
+    let lineHeight: CGFloat
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let lines = max(1, Int((rect.height / lineHeight).rounded()))
+        let height = rect.height / CGFloat(lines)
+        var path = Path()
+        for line in 0..<lines {
+            let part = min(max(progress * Double(lines) - Double(line), 0), 1)
+            guard part > 0 else { break }
+            path.addRect(CGRect(x: rect.minX, y: rect.minY + CGFloat(line) * height, width: rect.width * part, height: height))
+        }
+        return path
+    }
+}
+
+private struct StruckOut: ViewModifier {
+    let isOn: Bool
+    let title: String
+    let font: Font
+    let lineHeight: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .topLeading) {
+            // 同样的字再排一遍，字透明，只留横线，换行的地方才对得上。
+            Text(verbatim: title)
+                .font(font)
+                .strikethrough(true, color: .white.opacity(0.6))
+                .foregroundStyle(.clear)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .mask { StrikeReveal(progress: isOn ? 1 : 0, lineHeight: lineHeight) }
+                // 跟方块填满同时。
+                .animation(reduceMotion ? nil : .smooth(duration: 0.3).delay(isOn ? 0.1 : 0), value: isOn)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+extension View {
+    /// 做完的事：一条横线从左往右把标题划掉。
+    func struckOut(_ isOn: Bool, title: String, font: Font, lineHeight: CGFloat) -> some View {
+        modifier(StruckOut(isOn: isOn, title: title, font: font, lineHeight: lineHeight))
+    }
+}
+
 /// 长方块右下角挂着一个圆圈，勾掉时两个都填满。
 struct TaskCheckTile: View {
     static let box = CGSize(width: 36, height: 26)
@@ -861,6 +914,7 @@ struct TaskReminderRow: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(isCompleted ? 0.5 : 0.96))
                     .fixedSize(horizontal: false, vertical: true)
+                    .struckOut(isCompleted, title: alert.event.title, font: .system(size: 13.5, weight: .semibold), lineHeight: 16)
                     .animation(.smooth(duration: 0.3), value: isCompleted)
                 Spacer(minLength: 0)
                 // 按最长的字留好位置，滑的时候字变了，名字也不会被挤换行。

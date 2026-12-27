@@ -591,6 +591,21 @@ struct EventListView: View {
     @Default(.autoScrollToNextEvent) private var autoScrollToNextEvent
     @Default(.showFullEventTitles) private var showFullEventTitles
     @State private var hoveredEventID: String?
+    /// 刚勾掉、横线还在划的。划完才真的勾掉，这一行才走；这时再点一下就是反悔。
+    @State private var finishing: [String: Task<Void, Never>] = [:]
+
+    private func finish(_ id: String) {
+        ReminderSound.playTaskDone()
+        finishing[id] = Task {
+            try? await Task.sleep(for: .seconds(0.9))
+            guard !Task.isCancelled else { return }
+            await calendarManager.setReminderCompleted(reminderID: id, completed: true)
+            // 等列表读到新的再放手，中间不会闪回没勾的样子。
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            finishing[id] = nil
+        }
+    }
 
     static func filteredEvents(events: [EventModel]) -> [EventModel] {
         events.filter { event in
@@ -761,19 +776,23 @@ struct EventListView: View {
 
     private func eventRow(_ event: EventModel, isHovered: Bool) -> some View {
         if event.type.isReminder {
-            let isCompleted: Bool
+            let isSaved: Bool
             if case .reminder(let completed) = event.type {
-                isCompleted = completed
+                isSaved = completed
             } else {
-                isCompleted = false
+                isSaved = false
             }
+            let isCompleted = isSaved || finishing[event.id] != nil
             return AnyView(
                 HStack(spacing: 8) {
                     ReminderToggle(
                         isOn: Binding(
                             get: { isCompleted },
                             set: { newValue in
-                                if newValue { ReminderSound.playTaskDone() }
+                                if newValue { return finish(event.id) }
+                                finishing[event.id]?.cancel()
+                                finishing[event.id] = nil
+                                // 横线还没划完就反悔的，也写一次没做完，正好碰上刚存进去也不会错。
                                 Task {
                                     await calendarManager.setReminderCompleted(
                                         reminderID: event.id, completed: newValue
@@ -789,6 +808,7 @@ struct EventListView: View {
                             .font(.callout)
                             .foregroundColor(.white)
                             .lineLimit(showFullEventTitles ? nil : 1)
+                            .struckOut(isCompleted, title: event.title, font: .callout, lineHeight: 15)
                         Spacer(minLength: 0)
                         VStack(alignment: .trailing, spacing: 4) {
                             if event.isOverdueReminder(today: Calendar.current.startOfDay(for: .now)) {
@@ -812,6 +832,7 @@ struct EventListView: View {
                     }
                     // 没做的都是亮的，过了点也一样；只有做完的才变暗。
                     .opacity(isCompleted ? 0.4 : 1)
+                    .animation(.smooth(duration: 0.3), value: isCompleted)
                 }
                 .padding(.vertical, 4)
             )

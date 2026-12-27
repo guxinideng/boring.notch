@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import boringNotch
 
@@ -110,5 +111,17 @@ final class IdleHomeEventsTests: XCTestCase {
         XCTAssertEqual(list.focus?.id, "没写时间")
         XCTAssertEqual(EventListView.arranged([all[0], all[2]], now: now).focus?.id, "倒数日")
         XCTAssertNil(EventListView.arranged([all[2], all[4]], now: now).focus)
+    }
+
+    /// 横线一行一行划：两行的先划完第一行，再划第二行。
+    func testStrikeGoesLineByLine() {
+        let two = CGRect(x: 0, y: 0, width: 100, height: 32)
+        func box(_ progress: Double) -> CGRect { StrikeReveal(progress: progress, lineHeight: 16).path(in: two).boundingRect }
+        XCTAssertTrue(StrikeReveal(progress: 0, lineHeight: 16).path(in: two).isEmpty)
+        XCTAssertEqual(box(0.25), CGRect(x: 0, y: 0, width: 50, height: 16))
+        XCTAssertEqual(box(0.5), CGRect(x: 0, y: 0, width: 100, height: 16))
+        XCTAssertFalse(StrikeReveal(progress: 0.75, lineHeight: 16).path(in: two).contains(CGPoint(x: 75, y: 24)))
+        XCTAssertTrue(StrikeReveal(progress: 0.75, lineHeight: 16).path(in: two).contains(CGPoint(x: 25, y: 24)))
+        XCTAssertEqual(box(1), two)
     }
 }
